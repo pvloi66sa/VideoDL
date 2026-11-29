@@ -16,6 +16,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.database.Cursor
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -285,11 +286,190 @@ class MainActivity : AppCompatActivity() {
         styleButton(cookieButton, rounded(Color.TRANSPARENT, 14, cStroke), cSub, 14, 48, 13f)
         root.addView(cookieButton, lp(18))
 
-        setContentView(ScrollView(this).apply {
+        val downloadScroll = ScrollView(this).apply {
             setBackgroundColor(cBg)
             isFillViewport = true
             addView(root)
-        })
+        }
+        val fileScroll = ScrollView(this).apply {
+            setBackgroundColor(cBg)
+            isFillViewport = true
+        }
+        val content = FrameLayout(this).apply {
+            addView(downloadScroll, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            fileScroll.visibility = View.GONE
+            addView(fileScroll, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        val tabDownload = Button(this).apply { text = "Tải video" }
+        val tabFiles = Button(this).apply { text = "Tệp đã tải" }
+        styleButton(tabDownload, gradient(12), Color.WHITE, 12, 44, 14f)
+        styleButton(tabFiles, rounded(cCard, 12, cStroke), cText, 12, 44, 14f)
+        val tabs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(tabDownload, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(6) })
+            addView(tabFiles, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginStart = dp(6) })
+        }
+        tabDownload.setOnClickListener {
+            downloadScroll.visibility = View.VISIBLE
+            fileScroll.visibility = View.GONE
+            tabDownload.background = ripple(gradient(12), 12)
+            tabFiles.background = ripple(rounded(cCard, 12, cStroke), 12)
+        }
+        tabFiles.setOnClickListener {
+            downloadScroll.visibility = View.GONE
+            fileScroll.visibility = View.VISIBLE
+            tabFiles.background = ripple(gradient(12), 12)
+            tabDownload.background = ripple(rounded(cCard, 12, cStroke), 12)
+            buildFileManager(fileScroll)
+        }
+        val main = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(8))
+            setBackgroundColor(cBg)
+            addView(tabs)
+            addView(content, LinearLayout.LayoutParams(0, 0, 1f))
+        }
+        setContentView(main)
+    }
+
+    // ---------------------------------------------------------------- Quản lý tệp đã tải
+
+    private fun buildFileManager(scroll: ScrollView) {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(12), dp(8), dp(20))
+        }
+        val heading = TextView(this).apply {
+            text = "Video / âm thanh đã tải"
+            setTextColor(cText); textSize = 20f; typeface = Typeface.DEFAULT_BOLD
+        }
+        panel.addView(heading)
+        val refresh = Button(this).apply {
+            text = "Làm mới danh sách"
+            setOnClickListener { buildFileManager(scroll) }
+        }
+        styleButton(refresh, rounded(cCard, 12, cStroke), cText, 12, 44, 14f)
+        panel.addView(refresh, lp(8))
+        val browse = Button(this).apply {
+            text = "Mở / chọn thư mục Movies/VideoDL"
+            setOnClickListener {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                val folderUri = android.provider.DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents", "primary:Movies/VideoDL")
+                intent.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, folderUri)
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                try { startActivity(intent) } catch (_: Exception) {
+                    Toast.makeText(this@MainActivity, "Không mở được trình quản lý tệp", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        styleButton(browse, rounded(Color.TRANSPARENT, 12, cStroke), cSub, 12, 44, 13f)
+        panel.addView(browse, lp(6))
+
+        val items = queryDownloadedItems()
+        panel.addView(TextView(this).apply {
+            text = if (items.isEmpty()) "Chưa có tệp nào. Video tải về nằm trong Movies/VideoDL." else "Có ${items.size} tệp"
+            setTextColor(cSub); textSize = 13f
+        }, lp(12))
+        items.forEach { item ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(cCard, 14, cStroke)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            val name = TextView(this).apply {
+                text = item.name; setTextColor(cText); textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+            }
+            val meta = TextView(this).apply {
+                text = "${item.kind} · ${android.text.format.Formatter.formatFileSize(this@MainActivity, item.size)}"
+                setTextColor(cSub); textSize = 12f
+            }
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val open = Button(this).apply {
+                text = "Mở"
+                setOnClickListener { openDownloaded(item.uri, item.mime) }
+            }
+            val share = Button(this).apply {
+                text = "Chia sẻ"
+                setOnClickListener {
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = item.mime; putExtra(Intent.EXTRA_STREAM, item.uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(send, "Chia sẻ tệp"))
+                }
+            }
+            val delete = Button(this).apply {
+                text = "Xóa"
+                setOnClickListener {
+                    androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Xóa tệp?")
+                        .setMessage(item.name)
+                        .setNegativeButton("Hủy", null)
+                        .setPositiveButton("Xóa") { _, _ ->
+                            try {
+                                contentResolver.delete(item.uri, null, null)
+                                Toast.makeText(this@MainActivity, "Đã xóa", Toast.LENGTH_SHORT).show()
+                                buildFileManager(scroll)
+                            } catch (e: Exception) {
+                                Toast.makeText(this@MainActivity, "Không xóa được: ${e.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }.show()
+                }
+            }
+            listOf(open, share, delete).forEach { b ->
+                styleButton(b, rounded(Color.TRANSPARENT, 10, cStroke), cText, 10, 40, 12f)
+                actions.addView(b, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) })
+            }
+            card.addView(name); card.addView(meta, lp(3)); card.addView(actions, lp(8))
+            panel.addView(card, lp(8))
+        }
+        scroll.removeAllViews()
+        scroll.addView(panel)
+    }
+
+    private data class DownloadedItem(val uri: android.net.Uri, val name: String, val mime: String, val size: Long, val kind: String)
+
+    private fun queryDownloadedItems(): List<DownloadedItem> {
+        val result = mutableListOf<DownloadedItem>()
+        val videoProjection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.SIZE)
+        val audioProjection = videoProjection
+        val collections = listOf(
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "Video",
+            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "Âm thanh"
+        )
+        collections.forEach { (collection, kind) ->
+            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val args = arrayOf("%VideoDL%")
+            try {
+                contentResolver.query(collection, videoProjection, selection, args,
+                    "${MediaStore.MediaColumns.DATE_ADDED} DESC")?.use { c ->
+                    val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                    val nameCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val mimeCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+                    val sizeCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                    while (c.moveToNext()) {
+                        val uri = android.content.ContentUris.withAppendedId(collection, c.getLong(idCol))
+                        result.add(DownloadedItem(uri, c.getString(nameCol) ?: "Tệp", c.getString(mimeCol) ?: "*/*",
+                            c.getLong(sizeCol), kind))
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return result.sortedByDescending { it.name.lowercase() }
+    }
+
+    private fun openDownloaded(uri: android.net.Uri, mime: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Không có ứng dụng phù hợp để mở tệp", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun pasteFromClipboard() {
@@ -364,17 +544,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveCookies(): Int {
-        val raw = CookieManager.getInstance().getCookie("https://www.douyin.com") ?: return 0
-        val sb = StringBuilder("# Netscape HTTP Cookie File\n")
+        val cm = CookieManager.getInstance()
+        val domains = listOf("https://www.douyin.com", "https://douyin.com", "https://www.iesdouyin.com")
+        val sb = StringBuilder("# Netscape HTTP Cookie File\\n")
         var n = 0
-        raw.split(";").forEach { part ->
-            val kv = part.trim()
-            val idx = kv.indexOf('=')
-            if (idx > 0) {
-                sb.append(".douyin.com\tTRUE\t/\tFALSE\t2147483647\t")
-                    .append(kv.substring(0, idx)).append('\t')
-                    .append(kv.substring(idx + 1)).append('\n')
-                n++
+        domains.forEach { url ->
+            val domain = when {
+                url.contains("iesdouyin") -> ".iesdouyin.com"
+                else -> ".douyin.com"
+            }
+            val raw = cm.getCookie(url) ?: return@forEach
+            raw.split(";").forEach { part ->
+                val kv = part.trim()
+                val idx = kv.indexOf('=')
+                if (idx > 0) {
+                    val name = kv.substring(0, idx).trim()
+                    val value = kv.substring(idx + 1).trim()
+                    if (name.isNotEmpty()) {
+                        // Netscape format: domain, include-subdomains, path, secure, expiry, name, value
+                        sb.append(domain).append("\\tTRUE\\t/\\tTRUE\\t0\\t")
+                            .append(name).append('\\t').append(value).append('\\n')
+                        n++
+                    }
+                }
             }
         }
         if (n > 0) File(filesDir, "cookies.txt").writeText(sb.toString())
@@ -806,6 +998,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val dir = File(cacheDir, "dl").apply { deleteRecursively(); mkdirs() }
+        val wantAudio = audioOnly.isChecked
         cancelled = false
         setDownloadEnabled(false)
         stopButton.visibility = View.VISIBLE
@@ -827,7 +1020,8 @@ class MainActivity : AppCompatActivity() {
                     try {
                         setStatus("Douyin - cách 1: đọc trang chia sẻ...")
                         val v = resolveDouyin(url)
-                        downloadDirect(v.playUrl, File(dir, "${v.title} [${v.id}].mp4"), onProgress = progress)
+                        val safeTitle = v.title.replace(Regex("[^\\p{L}\\p{N} _\\-()]"), "").trim().take(70).ifEmpty { "douyin" }
+                        downloadDirect(v.playUrl, File(dir, "$safeTitle [${v.id}].mp4"), onProgress = progress)
                         done = true
                     } catch (e: Exception) {
                         if (cancelled) throw e
@@ -870,8 +1064,10 @@ class MainActivity : AppCompatActivity() {
                             val cookies = File(filesDir, "cookies.txt")
                             if (cookies.exists()) addOption("--cookies", cookies.absolutePath)
                             addOption("--user-agent", desktopUa)
+                            addOption("--referer", "https://www.douyin.com/")
+                            addOption("--extractor-args", "douyin:verify_fp=0")
                         }
-                        if (audioOnly.isChecked) {
+                        if (wantAudio) {
                             addOption("-x")
                             addOption("--audio-format", "mp3")
                         } else {
