@@ -220,7 +220,7 @@ class MainActivity : AppCompatActivity() {
     private class DouyinVideo(val id: String, val title: String, val playUrl: String)
 
     /** Mở URL, tự theo dõi chuyển hướng (kể cả https -> http). */
-    private fun openConn(url: String, referer: String? = null): HttpURLConnection {
+    private fun openConn(url: String, referer: String? = null, ua: String = mobileUa): HttpURLConnection {
         var current = url
         repeat(6) {
             if (cancelled) throw IOException("cancelled")
@@ -228,7 +228,8 @@ class MainActivity : AppCompatActivity() {
             conn.instanceFollowRedirects = false
             conn.connectTimeout = 15000
             conn.readTimeout = 20000
-            conn.setRequestProperty("User-Agent", mobileUa)
+            conn.setRequestProperty("User-Agent", ua)
+            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             if (referer != null) conn.setRequestProperty("Referer", referer)
             val code = conn.responseCode
             if (code in 300..399) {
@@ -292,66 +293,125 @@ class MainActivity : AppCompatActivity() {
                 }
                 sb.append("; ")
             } else {
-                sb.append("keys=").append(page.keys().asSequence().toList()).append("; ")
+                sb.append("isSpider=").append(page.opt("isSpider"))
+                    .append(", renderInSSR=").append(page.opt("renderInSSR"))
+                    .append(", không có videoInfoRes; ")
             }
         }
-        return sb.toString().take(400)
+        return sb.toString().take(300)
     }
 
-    /** Cách 1: đọc dữ liệu video từ trang chia sẻ của Douyin. */
-    private fun resolveDouyin(shortUrl: String): DouyinVideo {
-        val re = Regex("window\\._ROUTER_DATA\\s*=\\s*")
-        var (finalUrl, html) = httpGet(shortUrl)
-        var m = re.find(html)
-        if (m == null) {
-            val id = Regex("(\\d{15,})").find(finalUrl)?.value
-                ?: throw IOException("Không tìm thấy ID video")
-            html = httpGet("https://www.iesdouyin.com/share/video/$id/").second
-            m = re.find(html)
-        }
-        val marker = m ?: throw IOException("Trang chia sẻ không có dữ liệu (độ dài ${html.length})")
-        val start = marker.range.last + 1
-        val end = html.indexOf("</script>", start)
-        if (end < 0) throw IOException("Dữ liệu trang bị lỗi")
-        val json = JSONObject(html.substring(start, end).trim().removeSuffix(";"))
+    /** Lấy ID video từ link rút gọn (theo dõi chuyển hướng). */
+    private fun douyinId(url: String): String {
+        val c = openConn(url)
+        val finalUrl = c.url.toString()
+        c.disconnect()
+        return Regex("(\\d{15,})").find(finalUrl)?.value ?: throw IOException("Không tìm thấy ID video")
+    }
 
+    private fun videoFromJson(json: JSONObject, id: String): DouyinVideo? {
         val item = findItem(json)
-        val playRaw = findPlayUrl(item?.optJSONObject("video")) ?: findPlayUrl(json)
-            ?: throw IOException("Không tìm thấy link video. Dữ liệu: ${diagnose(json)}")
-
-        val id = item?.optString("aweme_id").takeUnless { it.isNullOrEmpty() }
-            ?: Regex("(\\d{15,})").find(finalUrl)?.value ?: "douyin"
+        val playRaw = findPlayUrl(item?.optJSONObject("video")) ?: findPlayUrl(json) ?: return null
+        val realId = item?.optString("aweme_id").takeUnless { it.isNullOrEmpty() } ?: id
         val title = (item?.optString("desc") ?: "")
             .replace(Regex("[^\\p{L}\\p{N} _\\-()]"), "")
             .trim().take(50).ifEmpty { "douyin" }
-        return DouyinVideo(id, title, playRaw.replace("playwm", "play"))
+        return DouyinVideo(realId, title, playRaw.replace("playwm", "play"))
     }
 
-    /** Cách 2: mở trang bằng WebView (như trình duyệt thật) và lấy link từ thẻ <video>. */
-    private fun resolveViaWebView(url: String): String {
+    /** Cách 1: đọc trang chia sẻ, rồi thử API cũ. */
+    private fun resolveDouyin(shortUrl: String): DouyinVideo {
+        val re = Regex("window\\._ROUTER_DATA\\s*=\\s*")
+        val (finalUrl, html0) = httpGet(shortUrl)
+        val id = Regex("(\\d{15,})").find(finalUrl)?.value
+            ?: throw IOException("Không tìm thấy ID video")
+        val notes = mutableListOf<String>()
+
+        // 1a) Trang chia sẻ
+        try {
+            var html = html0
+            var m = re.find(html)
+            if (m == null) {
+                html = httpGet("https://www.iesdouyin.com/share/video/$id/").second
+                m = re.find(html)
+            }
+            val marker = m ?: throw IOException("trang không có dữ liệu")
+            val start = marker.range.last + 1
+            val end = html.indexOf("</script>", start)
+            if (end < 0) throw IOException("dữ liệu trang bị lỗi")
+            val json = JSONObject(html.substring(start, end).trim().removeSuffix(";"))
+            videoFromJson(json, id)?.let { return it }
+            notes.add("Trang: " + diagnose(json))
+        } catch (e: Exception) {
+            if (cancelled) throw e
+            notes.add("Trang: ${e.message}")
+        }
+
+        // 1b) API cũ
+        try {
+            val body = httpGet("https://www.iesdouyin.com/web/api/v2/aweme/iteminfo/?item_ids=$id").second
+            val json = JSONObject(body)
+            videoFromJson(json, id)?.let { return it }
+            notes.add("API: item_list=${json.optJSONArray("item_list")?.length() ?: -1}")
+        } catch (e: Exception) {
+            if (cancelled) throw e
+            notes.add("API: ${e.message}")
+        }
+        throw IOException("Không tìm thấy link video. " + notes.joinToString(" | "))
+    }
+
+    /**
+     * Cách 2: mở douyin.com/video/ID trong trình duyệt nhúng hiện toàn màn hình.
+     * Người dùng có thể hoàn thành hình xác minh; app tự lấy link từ thẻ <video> rồi đóng cửa sổ.
+     */
+    private fun resolveViaWebView(id: String): String {
         val latch = CountDownLatch(1)
         var result: String? = null
+        var dialogRef: Dialog? = null
         var webRef: WebView? = null
 
+        val js = "(function(){var v=document.querySelector('video');if(!v)return '';" +
+            "var s=v.currentSrc||v.src||'';" +
+            "if(!s||s.indexOf('blob:')===0){s='';var e=document.querySelectorAll('video source');" +
+            "for(var i=0;i<e.length;i++){if(e[i].src&&e[i].src.indexOf('blob:')!==0){s=e[i].src;break;}}}" +
+            "return s;})()"
+
         runOnUiThread {
-            val w = WebView(this)
-            webRef = w
-            w.settings.javaScriptEnabled = true
-            w.settings.domStorageEnabled = true
-            w.settings.userAgentString = mobileUa
-            w.webViewClient = WebViewClient()
-            addContentView(w, ViewGroup.LayoutParams(1, 1))
-            w.loadUrl(url)
+            val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+            val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val p = (12 * resources.displayMetrics.density).toInt()
+            val info = TextView(this).apply {
+                text = "Đang mở Douyin... Nếu có hình xác minh, hãy hoàn thành. App sẽ tự lấy video và đóng cửa sổ này."
+                setPadding(p, p, p, p)
+            }
+            val web = WebView(this).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.userAgentString = desktopUa
+                webViewClient = WebViewClient()
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                loadUrl("https://www.douyin.com/video/$id")
+            }
+            val cancelBtn = Button(this).apply {
+                text = "Hủy"
+                setOnClickListener { latch.countDown(); dialog.dismiss() }
+            }
+            layout.addView(info)
+            layout.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            layout.addView(cancelBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            dialog.setContentView(layout)
+            dialog.setOnDismissListener { latch.countDown() }
+            dialog.show()
+            dialogRef = dialog
+            webRef = web
 
             val handler = Handler(Looper.getMainLooper())
             var tries = 0
             val poll = object : Runnable {
                 override fun run() {
-                    if (cancelled || tries++ > 25) { latch.countDown(); return }
-                    val js = "(function(){var v=document.querySelector('video');if(!v)return '';" +
-                        "var s=v.currentSrc||v.src;if(!s){var e=v.querySelector('source');if(e)s=e.src;}" +
-                        "return s||'';})()"
-                    w.evaluateJavascript(js) { raw ->
+                    if (cancelled || latch.count == 0L || tries++ > 80) { latch.countDown(); return }
+                    web.evaluateJavascript(js) { raw ->
                         val s: String = try {
                             (JSONTokener(raw ?: "\"\"").nextValue() as? String) ?: ""
                         } catch (e: Exception) { "" }
@@ -359,24 +419,29 @@ class MainActivity : AppCompatActivity() {
                             result = s
                             latch.countDown()
                         } else {
-                            handler.postDelayed(this, 1000)
+                            handler.postDelayed(this, 1500)
                         }
                     }
                 }
             }
-            handler.postDelayed(poll, 2000)
+            handler.postDelayed(poll, 3000)
         }
 
-        latch.await(40, TimeUnit.SECONDS)
+        latch.await(150, TimeUnit.SECONDS)
         runOnUiThread {
+            saveCookies()  // lưu cookies của phiên này cho yt-dlp dùng
+            try { dialogRef?.dismiss() } catch (_: Exception) {}
             webRef?.let { (it.parent as? ViewGroup)?.removeView(it); it.destroy() }
         }
         if (cancelled) throw IOException("cancelled")
-        return result ?: throw IOException("Trình duyệt nhúng không thấy video")
+        return result ?: throw IOException("Không lấy được video từ trình duyệt (đã đóng hoặc hết thời gian)")
     }
 
-    private fun downloadDirect(url: String, target: File, referer: String? = null, onProgress: (Int) -> Unit) {
-        val conn = openConn(url, referer)
+    private fun downloadDirect(
+        url: String, target: File, referer: String? = null, ua: String = mobileUa,
+        onProgress: (Int) -> Unit
+    ) {
+        val conn = openConn(url, referer, ua)
         val total = conn.contentLengthLong
         conn.inputStream.use { input ->
             target.outputStream().use { out ->
@@ -467,14 +532,16 @@ class MainActivity : AppCompatActivity() {
                         dir.listFiles()?.forEach { f -> f.delete() }
                     }
 
-                    // Cách 2: trình duyệt nhúng
+                    // Cách 2: mở douyin.com trong trình duyệt nhúng (bạn có thể hoàn thành hình xác minh)
                     if (!done) {
                         try {
-                            setStatus("Douyin - cách 2: dùng trình duyệt nhúng (có thể mất ~30 giây)...")
-                            val src = resolveViaWebView(url).replace("playwm", "play")
+                            setStatus("Douyin - cách 2: đang mở trình duyệt, nếu có hình xác minh hãy hoàn thành...")
+                            val id = douyinId(url)
+                            val src = resolveViaWebView(id)
+                            setStatus("Đã tìm thấy video, đang tải...")
                             downloadDirect(
-                                src, File(dir, "douyin_${System.currentTimeMillis()}.mp4"),
-                                referer = "https://www.douyin.com/", onProgress = progress
+                                src, File(dir, "douyin_$id.mp4"),
+                                referer = "https://www.douyin.com/", ua = desktopUa, onProgress = progress
                             )
                             done = true
                         } catch (e: Exception) {
