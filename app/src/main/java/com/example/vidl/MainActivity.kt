@@ -360,30 +360,86 @@ class MainActivity : AppCompatActivity() {
         throw IOException("Không tìm thấy link video. " + notes.joinToString(" | "))
     }
 
+    private class Cand(val url: String, val ua: String)
+    private class WebResult(val urls: List<String>, val videoIds: Set<String>, val title: String?)
+
+    private fun jsString(raw: String?): String = try {
+        (JSONTokener(raw ?: "\"\"").nextValue() as? String) ?: ""
+    } catch (e: Exception) { "" }
+
+    private fun normUrl(u: String): String = when {
+        u.startsWith("//") -> "https:$u"
+        u.startsWith("http") -> u
+        else -> ""
+    }
+
+    private fun looksLikeVideoUrl(u: String): Boolean =
+        u.startsWith("http") && !u.contains(".m4s") && !u.contains("mime_type=audio") &&
+            (u.contains("douyinvod") || u.contains("mime_type=video") || u.contains(".mp4") || u.contains("/aweme/v1/play"))
+
+    /** Thu thập mọi link phát video trong dữ liệu chi tiết (RENDER_DATA), gồm cả các bản chất lượng khác nhau. */
+    private fun collectRdUrls(node: Any?, out: MutableList<String>) {
+        when (node) {
+            is JSONObject -> {
+                for (k in node.keys()) {
+                    val v = node.opt(k)
+                    if (k == "playAddr" && v is JSONArray) {
+                        for (i in 0 until v.length()) {
+                            val src = v.optJSONObject(i)?.optString("src") ?: ""
+                            if (src.isNotEmpty()) out.add(src)
+                        }
+                    } else if (k == "play_addr" && v is JSONObject) {
+                        val a = v.optJSONArray("url_list")
+                        if (a != null) for (i in 0 until a.length()) out.add(a.optString(i))
+                    } else if (k == "playApi" && v is String && v.isNotEmpty()) {
+                        out.add(v)
+                    }
+                    collectRdUrls(v, out)
+                }
+            }
+            is JSONArray -> for (i in 0 until node.length()) collectRdUrls(node.opt(i), out)
+        }
+    }
+
     /**
-     * Cách 2: mở douyin.com/video/ID trong trình duyệt nhúng hiện toàn màn hình.
-     * Người dùng có thể hoàn thành hình xác minh; app tự lấy link từ thẻ <video> rồi đóng cửa sổ.
+     * Lấy thông tin video qua trình duyệt nhúng.
+     * Bước 1: chạy NGẦM (không hiện gì). Bước 2 (chỉ khi cần, ví dụ Douyin đòi xác minh): hiện cửa sổ cho bạn hoàn thành.
      */
-    private fun resolveViaWebView(id: String): String {
+    private fun fetchViaWebView(id: String): WebResult {
+        setStatus("Douyin - cách 2: đang lấy thông tin video (chạy ngầm)...")
+        runWebStage(id, visible = false, timeoutSec = 30)?.let { return it }
+        if (cancelled) throw IOException("cancelled")
+        setStatus("Douyin cần xác minh: hãy hoàn thành trong cửa sổ vừa mở (chỉ cần làm 1 lần)...")
+        runWebStage(id, visible = true, timeoutSec = 150)?.let { return it }
+        if (cancelled) throw IOException("cancelled")
+        throw IOException("Không lấy được video từ trình duyệt (hết thời gian hoặc cửa sổ đã bị đóng)")
+    }
+
+    private fun runWebStage(id: String, visible: Boolean, timeoutSec: Long): WebResult? {
         val latch = CountDownLatch(1)
-        var result: String? = null
+        val found = LinkedHashSet<String>()
+        val rdUrls = mutableListOf<String>()
+        val videoIds = linkedSetOf<String>()
+        var title: String? = null
+        var rdDone = false
+        var firstFoundAt = 0L
         var dialogRef: Dialog? = null
         var webRef: WebView? = null
+        val endAt = System.currentTimeMillis() + timeoutSec * 1000
 
-        val js = "(function(){var v=document.querySelector('video');if(!v)return '';" +
-            "var s=v.currentSrc||v.src||'';" +
-            "if(!s||s.indexOf('blob:')===0){s='';var e=document.querySelectorAll('video source');" +
-            "for(var i=0;i<e.length;i++){if(e[i].src&&e[i].src.indexOf('blob:')!==0){s=e[i].src;break;}}}" +
-            "return s;})()"
+        val auto = if (visible) "" else
+            "try{var v0=document.querySelector('video');if(v0&&v0.paused){v0.muted=true;v0.play().catch(function(){});}}catch(e){}" +
+            "try{document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',keyCode:27,bubbles:true}));}catch(e){}"
+        val jsCollect = "(function(){" + auto + "var s=[];" +
+            "try{document.querySelectorAll('video').forEach(function(v){if(v.currentSrc)s.push(v.currentSrc);if(v.src)s.push(v.src);" +
+            "v.querySelectorAll('source').forEach(function(e){if(e.src)s.push(e.src);});});}catch(e){}" +
+            "try{performance.getEntriesByType('resource').forEach(function(e){" +
+            "if(/douyinvod|mime_type=video|\\.mp4/.test(e.name))s.push(e.name);});}catch(e){}" +
+            "return JSON.stringify({s:s,rd:!!document.getElementById('RENDER_DATA')});})()"
+        val jsRd = "(function(){try{var e=document.getElementById('RENDER_DATA');" +
+            "return e?decodeURIComponent(e.textContent):'';}catch(x){return '';}})()"
 
         runOnUiThread {
-            val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-            val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            val p = (12 * resources.displayMetrics.density).toInt()
-            val info = TextView(this).apply {
-                text = "Đang mở Douyin... Nếu có hình xác minh, hãy hoàn thành. App sẽ tự lấy video và đóng cửa sổ này."
-                setPadding(p, p, p, p)
-            }
             val web = WebView(this).apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
@@ -393,48 +449,126 @@ class MainActivity : AppCompatActivity() {
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 loadUrl("https://www.douyin.com/video/$id")
             }
-            val cancelBtn = Button(this).apply {
-                text = "Hủy"
-                setOnClickListener { latch.countDown(); dialog.dismiss() }
-            }
-            layout.addView(info)
-            layout.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            layout.addView(cancelBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            dialog.setContentView(layout)
-            dialog.setOnDismissListener { latch.countDown() }
-            dialog.show()
-            dialogRef = dialog
             webRef = web
 
+            if (visible) {
+                val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+                val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                val p = (12 * resources.displayMetrics.density).toInt()
+                val info = TextView(this).apply {
+                    text = "Douyin yêu cầu xác minh. Hãy hoàn thành (nếu có hình/thanh trượt). App sẽ tự lấy video và đóng cửa sổ này."
+                    setPadding(p, p, p, p)
+                }
+                val cancelBtn = Button(this).apply {
+                    text = "Hủy"
+                    setOnClickListener { latch.countDown(); dialog.dismiss() }
+                }
+                layout.addView(info)
+                layout.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                layout.addView(cancelBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                dialog.setContentView(layout)
+                dialog.setOnDismissListener { latch.countDown() }
+                dialog.show()
+                dialogRef = dialog
+            } else {
+                // Ẩn hoàn toàn: đặt ngoài màn hình, kích thước như màn hình máy tính nhỏ
+                addContentView(web, ViewGroup.LayoutParams(1280, 720))
+                web.translationX = -4000f
+            }
+
             val handler = Handler(Looper.getMainLooper())
-            var tries = 0
             val poll = object : Runnable {
                 override fun run() {
-                    if (cancelled || latch.count == 0L || tries++ > 80) { latch.countDown(); return }
-                    web.evaluateJavascript(js) { raw ->
-                        val s: String = try {
-                            (JSONTokener(raw ?: "\"\"").nextValue() as? String) ?: ""
-                        } catch (e: Exception) { "" }
-                        if (s.startsWith("http")) {
-                            result = s
-                            latch.countDown()
+                    if (cancelled || latch.count == 0L || System.currentTimeMillis() > endAt) {
+                        latch.countDown(); return
+                    }
+                    web.evaluateJavascript(jsCollect) { raw ->
+                        var hasRd = false
+                        try {
+                            val o = JSONObject(jsString(raw).ifEmpty { "{}" })
+                            val arr = o.optJSONArray("s")
+                            if (arr != null) for (i in 0 until arr.length()) {
+                                val u = normUrl(arr.optString(i))
+                                if (looksLikeVideoUrl(u)) found.add(u)
+                            }
+                            hasRd = o.optBoolean("rd")
+                        } catch (_: Exception) {}
+
+                        if (found.isNotEmpty() && firstFoundAt == 0L) firstFoundAt = System.currentTimeMillis()
+
+                        if (hasRd && !rdDone) {
+                            rdDone = true
+                            web.evaluateJavascript(jsRd) { raw2 ->
+                                val text = jsString(raw2)
+                                try {
+                                    val json = JSONObject(text)
+                                    val tmp = mutableListOf<String>()
+                                    collectRdUrls(json, tmp)
+                                    tmp.map { normUrl(it) }.filter { looksLikeVideoUrl(it) }.forEach { rdUrls.add(it) }
+                                    title = findItem(json)?.optString("desc")
+                                    Regex("\"uri\":\"(v[0-9a-z]{18,})\"").findAll(text).forEach { videoIds.add(it.groupValues[1]) }
+                                } catch (_: Exception) {}
+                                if (rdUrls.isNotEmpty()) latch.countDown() else handler.postDelayed(this, 1000)
+                            }
+                        } else if (firstFoundAt != 0L && System.currentTimeMillis() - firstFoundAt > 10000) {
+                            latch.countDown()   // đã đợi trình phát nâng chất lượng
                         } else {
-                            handler.postDelayed(this, 1500)
+                            handler.postDelayed(this, 1000)
                         }
                     }
                 }
             }
-            handler.postDelayed(poll, 3000)
+            handler.postDelayed(poll, 2500)
         }
 
-        latch.await(150, TimeUnit.SECONDS)
+        latch.await(timeoutSec + 10, TimeUnit.SECONDS)
         runOnUiThread {
-            saveCookies()  // lưu cookies của phiên này cho yt-dlp dùng
+            saveCookies()
+            CookieManager.getInstance().flush()
             try { dialogRef?.dismiss() } catch (_: Exception) {}
             webRef?.let { (it.parent as? ViewGroup)?.removeView(it); it.destroy() }
         }
         if (cancelled) throw IOException("cancelled")
-        return result ?: throw IOException("Không lấy được video từ trình duyệt (đã đóng hoặc hết thời gian)")
+
+        val all = (rdUrls + found).distinct()
+        if (all.isEmpty()) return null
+        all.forEach { u -> Regex("video_id=([0-9A-Za-z]{10,})").find(u)?.let { videoIds.add(it.groupValues[1]) } }
+        return WebResult(all, videoIds, title)
+    }
+
+    private fun buildCandidates(w: WebResult): List<Cand> {
+        val list = mutableListOf<Cand>()
+        val rdFirst = w.urls
+        rdFirst.take(6).forEach { list.add(Cand(it, desktopUa)) }
+        for (vid in w.videoIds.take(2)) {
+            for (r in listOf("1080p", "720p")) {
+                list.add(Cand("https://aweme.snssdk.com/aweme/v1/play/?video_id=$vid&ratio=$r&line=0", mobileUa))
+            }
+        }
+        rdFirst.drop(6).forEach { list.add(Cand(it, desktopUa)) }
+        return list.distinctBy { it.url }.take(10)
+    }
+
+    private fun probeSize(c: Cand): Long = try {
+        val conn = openConn(c.url, "https://www.douyin.com/", c.ua)
+        val n = conn.contentLengthLong
+        conn.disconnect()
+        n
+    } catch (e: Exception) {
+        if (cancelled) throw IOException("cancelled")
+        -1L
+    }
+
+    /** Hỏi dung lượng từng bản và chọn bản lớn nhất (thường là chất lượng cao nhất). */
+    private fun pickBest(cands: List<Cand>): Pair<Cand, Long>? {
+        var best: Cand? = null
+        var bestSize = -1L
+        for (c in cands) {
+            val size = probeSize(c)
+            if (size > bestSize) { best = c; bestSize = size }
+        }
+        val b = best ?: return null
+        return if (bestSize > 50_000) Pair(b, bestSize) else null
     }
 
     private fun downloadDirect(
@@ -532,16 +666,21 @@ class MainActivity : AppCompatActivity() {
                         dir.listFiles()?.forEach { f -> f.delete() }
                     }
 
-                    // Cách 2: mở douyin.com trong trình duyệt nhúng (bạn có thể hoàn thành hình xác minh)
+                    // Cách 2: lấy thông tin qua trình duyệt nhúng (chạy ngầm, chỉ hiện cửa sổ khi cần xác minh)
                     if (!done) {
                         try {
-                            setStatus("Douyin - cách 2: đang mở trình duyệt, nếu có hình xác minh hãy hoàn thành...")
                             val id = douyinId(url)
-                            val src = resolveViaWebView(id)
-                            setStatus("Đã tìm thấy video, đang tải...")
+                            val web = fetchViaWebView(id)
+                            setStatus("Đang chọn bản chất lượng cao nhất...")
+                            val (best, size) = pickBest(buildCandidates(web))
+                                ?: throw IOException("Không có link video nào tải được")
+                            val title = (web.title ?: "")
+                                .replace(Regex("[^\\p{L}\\p{N} _\\-()]"), "")
+                                .trim().take(50).ifEmpty { "douyin" }
+                            setStatus("Đang tải bản ${size / 1024 / 1024} MB...")
                             downloadDirect(
-                                src, File(dir, "douyin_$id.mp4"),
-                                referer = "https://www.douyin.com/", ua = desktopUa, onProgress = progress
+                                best.url, File(dir, "$title [$id].mp4"),
+                                referer = "https://www.douyin.com/", ua = best.ua, onProgress = progress
                             )
                             done = true
                         } catch (e: Exception) {
