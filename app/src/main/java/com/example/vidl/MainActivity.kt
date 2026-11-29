@@ -400,8 +400,146 @@ class MainActivity : AppCompatActivity() {
         val mime = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(file.extension.lowercase()) ?: "video/mp4"
         val isAudio = mime.startsWith("audio")
-        val collection = if (isAudio)
+        val collection = if (isAudio) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        else
+        } else {
             MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        val folder = (if
+        }
+        val baseDir = if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+        val folder = baseDir + "/VideoDL"
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(collection, values) ?: return false
+        return try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { it.copyTo(out) }
+            } ?: return false
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            contentResolver.update(uri, values, null, null)
+            true
+        } catch (e: Exception) {
+            contentResolver.delete(uri, null, null)
+            false
+        }
+    }
+
+    // ---------------------------------------------------------------- Tải xuống
+
+    private fun startDownload() {
+        val url = Regex("https?://[^\\s\\u4e00-\\u9fff]+").find(input.text.toString())?.value
+        if (url == null) {
+            Toast.makeText(this, "Hãy dán một link hợp lệ", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dir = File(cacheDir, "dl").apply { deleteRecursively(); mkdirs() }
+        cancelled = false
+        button.isEnabled = false
+        stopButton.visibility = View.VISIBLE
+        bar.progress = 0
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val errors = mutableListOf<String>()
+            try {
+                var done = false
+                val progress = { p: Int ->
+                    runOnUiThread {
+                        bar.progress = p
+                        status.text = "Đang tải... $p%"
+                    }
+                }
+
+                if (url.contains("douyin")) {
+                    // Cách 1: đọc trang chia sẻ
+                    try {
+                        setStatus("Douyin - cách 1: đọc trang chia sẻ...")
+                        val v = resolveDouyin(url)
+                        downloadDirect(v.playUrl, File(dir, "${v.title} [${v.id}].mp4"), onProgress = progress)
+                        done = true
+                    } catch (e: Exception) {
+                        if (cancelled) throw e
+                        errors.add("Cách 1: ${e.message}")
+                        dir.listFiles()?.forEach { f -> f.delete() }
+                    }
+
+                    // Cách 2: trình duyệt nhúng
+                    if (!done) {
+                        try {
+                            setStatus("Douyin - cách 2: dùng trình duyệt nhúng (có thể mất ~30 giây)...")
+                            val src = resolveViaWebView(url).replace("playwm", "play")
+                            downloadDirect(
+                                src, File(dir, "douyin_${System.currentTimeMillis()}.mp4"),
+                                referer = "https://www.douyin.com/", onProgress = progress
+                            )
+                            done = true
+                        } catch (e: Exception) {
+                            if (cancelled) throw e
+                            errors.add("Cách 2: ${e.message}")
+                            dir.listFiles()?.forEach { f -> f.delete() }
+                        }
+                    }
+                }
+
+                // Cách cuối: yt-dlp
+                if (!done) {
+                    if (url.contains("douyin")) setStatus("Douyin - cách 3: yt-dlp...")
+                    val req = YoutubeDLRequest(url).apply {
+                        addOption("-o", "${dir.absolutePath}/%(title).80s [%(id)s].%(ext)s")
+                        addOption("--no-playlist")
+                        if (url.contains("douyin")) {
+                            val cookies = File(filesDir, "cookies.txt")
+                            if (cookies.exists()) addOption("--cookies", cookies.absolutePath)
+                            addOption("--user-agent", desktopUa)
+                        }
+                        if (audioOnly.isChecked) {
+                            addOption("-x")
+                            addOption("--audio-format", "mp3")
+                        } else {
+                            addOption("-f", "bv*+ba/b")
+                            addOption("--merge-output-format", "mp4")
+                        }
+                    }
+                    val pid = "dl-${System.currentTimeMillis()}"
+                    currentProcessId = pid
+                    if (cancelled) throw IOException("cancelled")
+                    YoutubeDL.getInstance().execute(req, pid) { p, _, line ->
+                        if (!cancelled) runOnUiThread {
+                            bar.progress = p.toInt().coerceIn(0, 100)
+                            status.text = line
+                        }
+                    }
+                }
+
+                val exts = setOf("mp4", "mkv", "webm", "mov", "mp3", "m4a", "opus")
+                val files = dir.listFiles()?.filter { f -> f.isFile && f.extension.lowercase() in exts } ?: emptyList()
+                var saved = 0
+                for (f in files) {
+                    if (saveToGallery(f)) { saved++; f.delete() }
+                }
+                setStatus(
+                    if (saved > 0) "Xong! Đã lưu $saved file vào Thư viện (Movies/VideoDL)"
+                    else "Tải xong nhưng không lưu được vào Thư viện"
+                )
+            } catch (e: Exception) {
+                if (cancelled) {
+                    dir.deleteRecursively()
+                    setStatus("Đã dừng tải.")
+                } else {
+                    errors.add("yt-dlp: ${e.message}")
+                    setStatus("Lỗi:\n" + errors.joinToString("\n"))
+                }
+            } finally {
+                currentProcessId = null
+                withContext(Dispatchers.Main) {
+                    button.isEnabled = true
+                    stopButton.visibility = View.GONE
+                }
+            }
+        }
+    }
+}
