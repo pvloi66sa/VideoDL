@@ -208,12 +208,119 @@ class MainActivity : AppCompatActivity() {
     private var lastSaved: FileItem? = null
     private var askedPerm = false
 
-    private val desktopUa =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-            "Chrome/124.0.0.0 Safari/537.36"
-    private val mobileUa =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 " +
+    private val desktopUa get() = cfg.desktopUa
+    private val mobileUa get() = cfg.mobileUa
+
+    // ---------------------------------------------------------------- Cấu hình từ xa
+
+    /**
+     * Mọi thông số hay thay đổi khi Douyin chỉnh trang đều nằm ở đây.
+     * App tải app-config.json từ GitHub mỗi lần mở; sửa file đó rồi push là mọi máy
+     * đã cài dùng được ngay, không phải cài lại APK. Thiếu mạng thì dùng bản đã lưu,
+     * không có bản lưu thì dùng các giá trị mặc định bên dưới.
+     */
+    private class Config {
+        var configVersion = 0
+        var message = ""
+        var desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        var mobileUa = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 " +
             "(KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
+        var ttwidRegisterUrl = "https://ttwid.bytedance.com/ttwid/union/register/"
+        var ttwidBody = "{\"region\":\"cn\",\"aid\":1768,\"needFid\":false,\"service\":\"www.ixigua.com\"," +
+            "\"migrate_info\":{\"ticket\":\"\",\"source\":\"node\"},\"cbUrlProtocol\":\"https\",\"union\":true}"
+        var ttwidMaxAgeDays = 150
+        var sharePageUrl = "https://www.iesdouyin.com/share/video/{id}/"
+        var shareReferer = "https://www.iesdouyin.com/"
+        var routerDataRegex = "window\\._ROUTER_DATA\\s*=\\s*"
+        var videoPageUrl = "https://www.douyin.com/video/{id}"
+        var detailApiPath = "/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383" +
+            "&channel=channel_pc_web&aweme_id={id}"
+        var videoUrlInclude = "douyinvod|mime_type=video|\\.mp4|/aweme/v1/play"
+        var videoUrlExclude = "\\.m4s|mime_type=audio"
+        var playFallbackUrl = "https://aweme.snssdk.com/aweme/v1/play/?video_id={vid}&ratio={res}p&line=0"
+        var watermarkFrom = "playwm"
+        var watermarkTo = "play"
+        var shortLinkIdRegex = "(\\d{15,})"
+        var minFileSize = 50_000L
+    }
+
+    @Volatile private var cfg = Config()
+    @Volatile private var cfgSource = "mặc định"
+
+    private val configUrls = listOf(
+        "https://raw.githubusercontent.com/pvloi66sa/VideoDL/main/app-config.json",
+        "https://cdn.jsdelivr.net/gh/pvloi66sa/VideoDL@main/app-config.json"
+    )
+
+    /** Đọc JSON vào Config. Trường nào thiếu hoặc sai thì giữ nguyên mặc định. */
+    private fun parseConfig(text: String): Config {
+        val o = JSONObject(text)
+        val c = Config()
+        fun str(key: String, cur: String): String {
+            val v = o.optString(key, "")
+            return if (v.isNotEmpty()) v else cur
+        }
+        fun rx(key: String, cur: String): String {
+            val v = o.optString(key, "")
+            if (v.isEmpty()) return cur
+            return try { Regex(v); v } catch (e: Exception) { cur }   // mẫu sai thì bỏ qua
+        }
+        c.configVersion = o.optInt("configVersion", 0)
+        c.message = o.optString("message", "")
+        c.desktopUa = str("desktopUa", c.desktopUa)
+        c.mobileUa = str("mobileUa", c.mobileUa)
+        c.ttwidRegisterUrl = str("ttwidRegisterUrl", c.ttwidRegisterUrl)
+        c.ttwidBody = str("ttwidBody", c.ttwidBody)
+        c.ttwidMaxAgeDays = o.optInt("ttwidMaxAgeDays", c.ttwidMaxAgeDays).coerceIn(1, 3650)
+        c.sharePageUrl = str("sharePageUrl", c.sharePageUrl)
+        c.shareReferer = str("shareReferer", c.shareReferer)
+        c.routerDataRegex = rx("routerDataRegex", c.routerDataRegex)
+        c.videoPageUrl = str("videoPageUrl", c.videoPageUrl)
+        c.detailApiPath = str("detailApiPath", c.detailApiPath)
+        c.videoUrlInclude = rx("videoUrlInclude", c.videoUrlInclude)
+        c.videoUrlExclude = rx("videoUrlExclude", c.videoUrlExclude)
+        c.playFallbackUrl = str("playFallbackUrl", c.playFallbackUrl)
+        c.watermarkFrom = str("watermarkFrom", c.watermarkFrom)
+        c.watermarkTo = str("watermarkTo", c.watermarkTo)
+        c.shortLinkIdRegex = rx("shortLinkIdRegex", c.shortLinkIdRegex)
+        c.minFileSize = o.optLong("minFileSize", c.minFileSize).coerceAtLeast(1000L)
+        return c
+    }
+
+    private fun fetchText(url: String): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        conn.setRequestProperty("User-Agent", "VideoDL")
+        conn.setRequestProperty("Cache-Control", "no-cache")
+        if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
+        return conn.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    /** Tải cấu hình mới; hỏng thì dùng bản đã lưu lần trước. */
+    private fun loadConfig() {
+        val cache = File(filesDir, "app-config.json")
+        for (u in configUrls) {
+            try {
+                val text = fetchText(u)
+                val c = parseConfig(text)       // phải đọc được rồi mới lưu
+                cfg = c
+                cfgSource = "bản ${c.configVersion} trên mạng"
+                cache.writeText(text)
+                return
+            } catch (_: Exception) {}
+        }
+        if (cache.exists()) {
+            try {
+                val c = parseConfig(cache.readText())
+                cfg = c
+                cfgSource = "bản ${c.configVersion} đã lưu"
+                return
+            } catch (_: Exception) { cache.delete() }
+        }
+        cfgSource = "mặc định"
+    }
 
     // Màu giao diện theo Fluent (Windows 11), tự đổi theo chế độ sáng/tối của máy
     private val darkMode: Boolean
@@ -245,6 +352,11 @@ class MainActivity : AppCompatActivity() {
         handleShare(intent)
 
         lifecycleScope.launch(Dispatchers.IO) {
+            setStatus("Đang tải cấu hình...")
+            loadConfig()
+            cfg.message.takeIf { it.isNotEmpty() }?.let { m ->
+                runOnUiThread { Toast.makeText(this@MainActivity, m, Toast.LENGTH_LONG).show() }
+            }
             try {
                 YoutubeDL.getInstance().init(application)
                 FFmpeg.getInstance().init(application)
@@ -255,9 +367,9 @@ class MainActivity : AppCompatActivity() {
             setStatus("Đang cập nhật yt-dlp...")
             try {
                 val r = YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.NIGHTLY)
-                setStatus("Sẵn sàng (yt-dlp: $r)")
+                setStatus("Sẵn sàng · yt-dlp: $r · cấu hình: $cfgSource")
             } catch (e: Exception) {
-                setStatus("Sẵn sàng (không cập nhật được yt-dlp: ${e.message})")
+                setStatus("Sẵn sàng · cấu hình: $cfgSource · không cập nhật được yt-dlp: ${e.message}")
             }
             withContext(Dispatchers.Main) { setDownloadEnabled(true) }
         }
@@ -846,7 +958,7 @@ class MainActivity : AppCompatActivity() {
             webViewClient = WebViewClient()
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             val vid = lastDouyinId
-            loadUrl(if (vid != null) "https://www.douyin.com/video/$vid" else "https://www.douyin.com")
+            loadUrl(if (vid != null) cfg.videoPageUrl.replace("{id}", vid) else "https://www.douyin.com")
         }
         val done = Button(this).apply {
             text = "Xong"
@@ -959,7 +1071,8 @@ class MainActivity : AppCompatActivity() {
         val c = openConn(url)
         val finalUrl = c.url.toString()
         c.disconnect()
-        return Regex("(\\d{15,})").find(finalUrl)?.value ?: throw IOException("Không tìm thấy ID video")
+        return Regex(cfg.shortLinkIdRegex).find(finalUrl)?.value
+            ?: throw IOException("Không tìm thấy ID video trong $finalUrl")
     }
 
     // ---------------------------------------------------------------- Douyin: cách 2 (trình duyệt ngầm, xác thực đúng video)
@@ -978,9 +1091,12 @@ class MainActivity : AppCompatActivity() {
         else -> ""
     }
 
-    private fun looksLikeVideoUrl(u: String): Boolean =
-        u.startsWith("http") && !u.contains(".m4s") && !u.contains("mime_type=audio") &&
-            (u.contains("douyinvod") || u.contains("mime_type=video") || u.contains(".mp4") || u.contains("/aweme/v1/play"))
+    private fun looksLikeVideoUrl(u: String): Boolean {
+        if (!u.startsWith("http")) return false
+        return try {
+            !Regex(cfg.videoUrlExclude).containsMatchIn(u) && Regex(cfg.videoUrlInclude).containsMatchIn(u)
+        } catch (e: Exception) { u.contains(".mp4") }
+    }
 
     /** Tìm object chi tiết video có đúng mã (awemeId / aweme_id) — để không nhầm sang video khác hay quảng cáo. */
     private fun findAwemeById(node: Any?, id: String): JSONObject? {
@@ -1106,7 +1222,7 @@ class MainActivity : AppCompatActivity() {
 
         val hookOk = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         // Có hook thì chỉ lắng nghe yêu cầu của chính trang; không tự gọi API (dễ bị treo).
-        val fetchUrl = "/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=$id"
+        val fetchUrl = cfg.detailApiPath.replace("{id}", id)
         val jsPoll = JS_POLL.replace("__FETCH__", fetchUrl).replace("__DOFETCH__", if (hookOk) "false" else "true")
 
         runOnUiThread {
@@ -1121,7 +1237,7 @@ class MainActivity : AppCompatActivity() {
             if (hookOk) {
                 try { WebViewCompat.addDocumentStartJavaScript(web, JS_HOOK, setOf("*")) } catch (_: Exception) {}
             }
-            web.loadUrl("https://www.douyin.com/video/$id")
+            web.loadUrl(cfg.videoPageUrl.replace("{id}", id))
             webRef = web
 
             if (visible) {
@@ -1233,7 +1349,8 @@ class MainActivity : AppCompatActivity() {
         // Link dự phòng theo từng mức, dùng khi dữ liệu trang không có đủ bản
         for (vid in w.videoIds.take(2)) {
             for (r in listOf(1080, 720, 480)) {
-                list.add(Cand("https://aweme.snssdk.com/aweme/v1/play/?video_id=$vid&ratio=${r}p&line=0", mobileUa, r))
+                val u = cfg.playFallbackUrl.replace("{vid}", vid).replace("{res}", r.toString())
+                list.add(Cand(u, mobileUa, r))
             }
         }
         return list.distinctBy { it.url }.take(14)
@@ -1257,7 +1374,7 @@ class MainActivity : AppCompatActivity() {
         val ok = mutableListOf<Pair<Cand, Long>>()
         for (c in cands) {
             val size = probeSize(c, cookie)
-            if (size > 50_000) ok.add(Pair(c, size))
+            if (size > cfg.minFileSize) ok.add(Pair(c, size))
         }
         if (ok.isEmpty()) return null
         if (q == Quality.BEST) return ok.maxByOrNull { it.second }
@@ -1303,19 +1420,15 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- Douyin: ttwid (cookie ẩn danh, không cần tài khoản)
 
-    private val ttwidBody =
-        "{\"region\":\"cn\",\"aid\":1768,\"needFid\":false,\"service\":\"www.ixigua.com\"," +
-            "\"migrate_info\":{\"ticket\":\"\",\"source\":\"node\"},\"cbUrlProtocol\":\"https\",\"union\":true}"
-
     private fun registerTtwid(): String {
-        val conn = URL("https://ttwid.bytedance.com/ttwid/union/register/").openConnection() as HttpURLConnection
+        val conn = URL(cfg.ttwidRegisterUrl).openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.connectTimeout = 15000
         conn.readTimeout = 20000
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("User-Agent", mobileUa)
-        conn.outputStream.use { it.write(ttwidBody.toByteArray(Charsets.UTF_8)) }
+        conn.outputStream.use { it.write(cfg.ttwidBody.toByteArray(Charsets.UTF_8)) }
         if (conn.responseCode != 200) throw IOException("đăng ký ttwid lỗi HTTP ${conn.responseCode}")
         try { conn.inputStream.use { it.readBytes() } } catch (_: Exception) {}
         for ((k, v) in conn.headerFields) {
@@ -1329,7 +1442,8 @@ class MainActivity : AppCompatActivity() {
     /** ttwid dùng được khoảng 1 năm; lưu lại để lần sau khỏi đăng ký. */
     private fun ttwid(): String {
         val f = File(filesDir, "ttwid.txt")
-        if (f.exists() && System.currentTimeMillis() - f.lastModified() < 150L * 24 * 3600 * 1000) {
+        val maxAge = cfg.ttwidMaxAgeDays.toLong() * 24 * 3600 * 1000
+        if (f.exists() && System.currentTimeMillis() - f.lastModified() < maxAge) {
             val v = f.readText().trim()
             if (v.isNotEmpty()) return v
         }
@@ -1345,11 +1459,11 @@ class MainActivity : AppCompatActivity() {
      */
     private fun resolveDouyinShare(id: String, cookie: String): WebResult {
         val conn = openConn(
-            "https://www.iesdouyin.com/share/video/$id/",
-            referer = "https://www.iesdouyin.com/", ua = mobileUa, cookie = cookie
+            cfg.sharePageUrl.replace("{id}", id),
+            referer = cfg.shareReferer, ua = mobileUa, cookie = cookie
         )
         val html = conn.inputStream.bufferedReader().use { it.readText() }
-        val m = Regex("window\\._ROUTER_DATA\\s*=\\s*").find(html)
+        val m = Regex(cfg.routerDataRegex).find(html)
             ?: throw IOException("trang chia sẻ không có dữ liệu (${html.length} ký tự)")
         val start = m.range.last + 1
         val end = html.indexOf("</script>", start)
@@ -1363,7 +1477,8 @@ class MainActivity : AppCompatActivity() {
         if (cands.isEmpty()) throw IOException("không có link phát trong dữ liệu")
         // playwm = bản có watermark, play = bản gốc
         return WebResult(
-            cands.map { Cand(it.url.replace("playwm", "play"), it.ua, it.res) }.distinctBy { it.url },
+            cands.map { Cand(it.url.replace(cfg.watermarkFrom, cfg.watermarkTo), it.ua, it.res) }
+                .distinctBy { it.url },
             ids, title
         )
     }
@@ -1491,7 +1606,7 @@ class MainActivity : AppCompatActivity() {
                 // Cách cuối: yt-dlp
                 if (!done) {
                     if (url.contains("douyin")) setStatus("Douyin - cách 3: yt-dlp...")
-                    val ytUrl = lastDouyinId?.let { "https://www.douyin.com/video/$it" } ?: url
+                    val ytUrl = lastDouyinId?.let { cfg.videoPageUrl.replace("{id}", it) } ?: url
                     val req = YoutubeDLRequest(ytUrl).apply {
                         addOption("-o", "${dir.absolutePath}/%(title).80s [%(id)s].%(ext)s")
                         addOption("--no-playlist")

@@ -23,3 +23,11 @@ jobs:
         with:
           name: VideoDL-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+
+  # Kiểm tra app-config.json có đúng cú pháp JSON trước khi nó đến tay người dùng
+  check-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate app-config.json
+        run: python3 -c "import json,sys; json.load(open('app-config.json')); print('app-config.json hợp lệ')"

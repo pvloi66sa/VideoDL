@@ -1,0 +1,35 @@
+{
+  "configVersion": 1,
+  "message": "",
+
+  "_ghiChu": "File này điều khiển cách app lấy video Douyin. Khi Douyin đổi, sửa file này rồi push là mọi máy đã cài tự dùng cấu hình mới ở lần mở app kế tiếp, KHÔNG cần cài lại APK. Mọi trường đều có thể bỏ trống; trường nào thiếu thì app dùng giá trị mặc định nằm sẵn trong APK.",
+
+  "_vềUserAgent": "Chuỗi nhận dạng trình duyệt gửi kèm mỗi yêu cầu.",
+  "desktopUa": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  "mobileUa": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
+
+  "_vềTtwid": "Cookie ẩn danh app tự đăng ký để đọc được trang chia sẻ. Không cần tài khoản.",
+  "ttwidRegisterUrl": "https://ttwid.bytedance.com/ttwid/union/register/",
+  "ttwidBody": "{\"region\":\"cn\",\"aid\":1768,\"needFid\":false,\"service\":\"www.ixigua.com\",\"migrate_info\":{\"ticket\":\"\",\"source\":\"node\"},\"cbUrlProtocol\":\"https\",\"union\":true}",
+  "ttwidMaxAgeDays": 150,
+
+  "_vềCách1": "Trang chia sẻ dành cho di động. {id} sẽ được thay bằng mã video.",
+  "sharePageUrl": "https://www.iesdouyin.com/share/video/{id}/",
+  "shareReferer": "https://www.iesdouyin.com/",
+  "routerDataRegex": "window\\._ROUTER_DATA\\s*=\\s*",
+
+  "_vềCách2": "Trang video chính và đường dẫn API chi tiết mà app lắng nghe trong trình duyệt ngầm.",
+  "videoPageUrl": "https://www.douyin.com/video/{id}",
+  "detailApiPath": "/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id={id}",
+
+  "_vềLinkPhát": "Mẫu nhận dạng link video, và link dự phòng theo từng mức chất lượng ({vid} = mã tệp, {res} = 1080/720/480).",
+  "videoUrlInclude": "douyinvod|mime_type=video|\\.mp4|/aweme/v1/play",
+  "videoUrlExclude": "\\.m4s|mime_type=audio",
+  "playFallbackUrl": "https://aweme.snssdk.com/aweme/v1/play/?video_id={vid}&ratio={res}p&line=0",
+  "watermarkFrom": "playwm",
+  "watermarkTo": "play",
+
+  "_vềKhác": "shortLinkIdRegex: cách lấy mã video từ link rút gọn. minFileSize: dưới ngưỡng này coi như link hỏng.",
+  "shortLinkIdRegex": "(\\d{15,})",
+  "minFileSize": 50000
+}
