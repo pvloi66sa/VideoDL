@@ -66,22 +66,18 @@ private const val JS_HOOK = """
 (function(){
   if(window.__vdHooked) return;
   window.__vdHooked=1; window.__vdLog=[]; window.__vdCap='';
-  function note(u,s,l){
-    try{
-      window.__vdLog.push(String(u).split('?')[0].slice(-48)+':'+s+':'+l);
-      if(window.__vdLog.length>25) window.__vdLog.shift();
-    }catch(e){}
-  }
+  function short(u){ try{ return String(u).split('?')[0].replace(/^https?:\/\/[^\/]+/,'').slice(-40); }catch(e){ return '?'; } }
+  function push(s){ try{ window.__vdLog.push(s); if(window.__vdLog.length>40) window.__vdLog.shift(); }catch(e){} }
   var of=window.fetch;
   if(of){
     window.fetch=function(){
-      var a=arguments; var u=(a[0]&&a[0].url)||a[0];
+      var a=arguments; var u=(a[0]&&a[0].url)||a[0]; var su=String(u);
+      if(su.indexOf('/aweme/')>=0) push('>'+short(su));
       return of.apply(this,a).then(function(r){
         try{
-          var su=String(u);
           if(su.indexOf('/aweme/')>=0){
             r.clone().text().then(function(t){
-              note(su,r.status,t.length);
+              push(short(su)+':'+r.status+':'+t.length);
               if(su.indexOf('aweme/detail')>=0 && t.length>50) window.__vdCap=t;
             });
           }
@@ -93,13 +89,13 @@ private const val JS_HOOK = """
   var oo=XMLHttpRequest.prototype.open, os=XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open=function(m,u){ this.__u=u; return oo.apply(this,arguments); };
   XMLHttpRequest.prototype.send=function(){
-    var x=this;
+    var x=this; var u=String(x.__u||'');
+    if(u.indexOf('/aweme/')>=0) push('>'+short(u));
     x.addEventListener('load',function(){
       try{
-        var u=String(x.__u||'');
         if(u.indexOf('/aweme/')>=0){
           var t=(x.responseType===''||x.responseType==='text')?x.responseText:'';
-          note(u,x.status,t.length);
+          push(short(u)+':'+x.status+':'+t.length);
           if(u.indexOf('aweme/detail')>=0 && t.length>50) window.__vdCap=t;
         }
       }catch(e){}
@@ -113,7 +109,7 @@ private const val JS_HOOK = """
 private const val JS_POLL = """
 (function(){
   try{
-    if(location.hostname.indexOf('douyin.com')>=0 && document.readyState==='complete'){
+    if(__DOFETCH__ && location.hostname.indexOf('douyin.com')>=0 && document.readyState==='complete'){
       var st=window.__vdState||0;
       if(st===0 || (st===3 && (window.__vdTries||0)<3)){
         window.__vdState=1; window.__vdTries=(window.__vdTries||0)+1; window.__vdres='';
@@ -144,18 +140,25 @@ private const val JS_RD = """
 private const val JS_DIAG = """
 (function(){
   try{
-    var t=((document.body&&document.body.innerText)||'').replace(/\s+/g,' ').slice(0,90);
-    var h=(document.documentElement.outerHTML||'');
+    var full=((document.body&&document.body.innerText)||'').replace(/\s+/g,' ');
     var flags=[];
-    if(/captcha|verify_|验证/i.test(h)) flags.push('verify');
-    if(/登录|扫码登录|Log in/i.test(t)) flags.push('login');
+    var cap=false;
+    try{
+      var els=document.querySelectorAll('[class*="captcha"],[id*="captcha"],iframe[src*="captcha"]');
+      for(var i=0;i<els.length;i++){
+        var r=els[i].getBoundingClientRect();
+        if(r.width>80&&r.height>40){cap=true;break;}
+      }
+    }catch(e){}
+    if(cap) flags.push('captcha');
+    if(/验证码|拖动|滑块|安全验证|请完成/.test(full)) flags.push('verifytext');
+    if(/视频数据加载中/.test(full)) flags.push('loading');
+    var lg=window.__vdLog||[];
+    var det=lg.filter(function(s){return s.indexOf('detail')>=0;}).slice(-4);
     return JSON.stringify({
-      title:(document.title||'').slice(0,40),
-      href:location.href.slice(0,70),
-      text:t, flags:flags,
-      log:(window.__vdLog||[]).slice(-5),
-      rd:!!document.getElementById('RENDER_DATA'),
-      st:window.__vdState||0
+      text:full.slice(0,50), tail:full.slice(-50), flags:flags,
+      det:det, log:lg.slice(-3), n:lg.length,
+      rd:!!document.getElementById('RENDER_DATA'), st:window.__vdState||0
     });
   }catch(e){return 'diag-error';}
 })()
@@ -184,6 +187,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var lastDouyinId: String? = null
     @Volatile private var lastDiag: String = ""
     @Volatile private var lastGated: Boolean = false
+    @Volatile private var lastLoading: Boolean = false
+    @Volatile private var lastUserClosed: Boolean = false
     private var lastSaved: FileItem? = null
     private var askedPerm = false
 
@@ -823,10 +828,10 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- Douyin: HTTP
 
-    private class DouyinVideo(val id: String, val title: String, val playUrl: String)
-
     /** Mở URL, tự theo dõi chuyển hướng (kể cả https -> http), gửi kèm cookies của WebView nếu có. */
-    private fun openConn(url: String, referer: String? = null, ua: String = mobileUa): HttpURLConnection {
+    private fun openConn(
+        url: String, referer: String? = null, ua: String = mobileUa, cookie: String? = null
+    ): HttpURLConnection {
         var current = url
         repeat(6) {
             if (cancelled) throw IOException("cancelled")
@@ -837,10 +842,14 @@ class MainActivity : AppCompatActivity() {
             conn.setRequestProperty("User-Agent", ua)
             conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             if (referer != null) conn.setRequestProperty("Referer", referer)
-            try {
-                val ck = CookieManager.getInstance().getCookie(current)
-                if (!ck.isNullOrEmpty()) conn.setRequestProperty("Cookie", ck)
-            } catch (_: Exception) {}
+            if (cookie != null) {
+                conn.setRequestProperty("Cookie", cookie)
+            } else {
+                try {
+                    val ck = CookieManager.getInstance().getCookie(current)
+                    if (!ck.isNullOrEmpty()) conn.setRequestProperty("Cookie", ck)
+                } catch (_: Exception) {}
+            }
             val code = conn.responseCode
             if (code in 300..399) {
                 val loc = conn.getHeaderField("Location") ?: throw IOException("Chuyển hướng thiếu Location")
@@ -854,12 +863,6 @@ class MainActivity : AppCompatActivity() {
         throw IOException("Quá nhiều lần chuyển hướng")
     }
 
-    private fun httpGet(url: String): Pair<String, String> {
-        val conn = openConn(url)
-        val body = conn.inputStream.bufferedReader().use { it.readText() }
-        return Pair(conn.url.toString(), body)
-    }
-
     /** Tìm đệ quy object "item" của video (có cả "video" và "desc"). */
     private fun findItem(node: Any?): JSONObject? {
         when (node) {
@@ -868,19 +871,6 @@ class MainActivity : AppCompatActivity() {
                 for (k in node.keys()) findItem(node.opt(k))?.let { return it }
             }
             is JSONArray -> for (i in 0 until node.length()) findItem(node.opt(i))?.let { return it }
-        }
-        return null
-    }
-
-    /** Tìm đệ quy link video đầu tiên trong "play_addr.url_list". */
-    private fun findPlayUrl(node: Any?): String? {
-        when (node) {
-            is JSONObject -> {
-                val list = node.optJSONObject("play_addr")?.optJSONArray("url_list")
-                if (list != null && list.length() > 0) return list.optString(0)
-                for (k in node.keys()) findPlayUrl(node.opt(k))?.let { return it }
-            }
-            is JSONArray -> for (i in 0 until node.length()) findPlayUrl(node.opt(i))?.let { return it }
         }
         return null
     }
@@ -908,55 +898,6 @@ class MainActivity : AppCompatActivity() {
         val finalUrl = c.url.toString()
         c.disconnect()
         return Regex("(\\d{15,})").find(finalUrl)?.value ?: throw IOException("Không tìm thấy ID video")
-    }
-
-    private fun videoFromJson(json: JSONObject, id: String): DouyinVideo? {
-        val item = findItem(json)
-        val playRaw = findPlayUrl(item?.optJSONObject("video")) ?: findPlayUrl(json) ?: return null
-        val realId = item?.optString("aweme_id").takeUnless { it.isNullOrEmpty() } ?: id
-        val title = (item?.optString("desc") ?: "")
-            .replace(Regex("[^\\p{L}\\p{N} _\\-()]"), "")
-            .trim().take(50).ifEmpty { "douyin" }
-        return DouyinVideo(realId, title, playRaw.replace("playwm", "play"))
-    }
-
-    /** Cách 1: đọc trang chia sẻ, rồi thử API cũ. */
-    private fun resolveDouyin(shortUrl: String): DouyinVideo {
-        val re = Regex("window\\._ROUTER_DATA\\s*=\\s*")
-        val (finalUrl, html0) = httpGet(shortUrl)
-        val id = Regex("(\\d{15,})").find(finalUrl)?.value
-            ?: throw IOException("Không tìm thấy ID video")
-        val notes = mutableListOf<String>()
-
-        try {
-            var html = html0
-            var m = re.find(html)
-            if (m == null) {
-                html = httpGet("https://www.iesdouyin.com/share/video/$id/").second
-                m = re.find(html)
-            }
-            val marker = m ?: throw IOException("trang không có dữ liệu")
-            val start = marker.range.last + 1
-            val end = html.indexOf("</script>", start)
-            if (end < 0) throw IOException("dữ liệu trang bị lỗi")
-            val json = JSONObject(html.substring(start, end).trim().removeSuffix(";"))
-            videoFromJson(json, id)?.let { return it }
-            notes.add("Trang: " + diagnose(json))
-        } catch (e: Exception) {
-            if (cancelled) throw e
-            notes.add("Trang: ${e.message}")
-        }
-
-        try {
-            val body = httpGet("https://www.iesdouyin.com/web/api/v2/aweme/iteminfo/?item_ids=$id").second
-            val json = JSONObject(body)
-            videoFromJson(json, id)?.let { return it }
-            notes.add("API: item_list=${json.optJSONArray("item_list")?.length() ?: -1}")
-        } catch (e: Exception) {
-            if (cancelled) throw e
-            notes.add("API: không có dữ liệu")
-        }
-        throw IOException("Không đọc được dữ liệu video. " + notes.joinToString(" | "))
     }
 
     // ---------------------------------------------------------------- Douyin: cách 2 (trình duyệt ngầm, xác thực đúng video)
@@ -1041,46 +982,62 @@ class MainActivity : AppCompatActivity() {
             val flags = o.optJSONArray("flags")
             val fl = mutableListOf<String>()
             if (flags != null) for (i in 0 until flags.length()) fl.add(flags.optString(i))
-            lastGated = fl.isNotEmpty()
-            val log = o.optJSONArray("log")
-            val lg = mutableListOf<String>()
-            if (log != null) for (i in 0 until log.length()) lg.add(log.optString(i))
-            lastDiag = ("trang=\"" + o.optString("title") + "\"; cờ=" + fl.joinToString(",") +
-                "; rd=" + o.optBoolean("rd") + "; api=" + o.optInt("st") +
-                "; log=" + lg.joinToString(",") + "; chữ=\"" + o.optString("text") + "\"").take(420)
+            lastGated = fl.contains("captcha") || fl.contains("verifytext")
+            lastLoading = fl.contains("loading")
+            fun list(key: String): String {
+                val a = o.optJSONArray(key) ?: return ""
+                val l = mutableListOf<String>()
+                for (i in 0 until a.length()) l.add(a.optString(i))
+                return l.joinToString(" ")
+            }
+            lastDiag = ("cờ=" + fl.joinToString(",") + "; rd=" + o.optBoolean("rd") + "; api=" + o.optInt("st") +
+                "; số yêu cầu=" + o.optInt("n") + "; detail=[" + list("det") + "]; cuối=[" + list("log") + "]" +
+                "; đầu=\"" + o.optString("text") + "\"; đuôi=\"" + o.optString("tail") + "\"").take(560)
         } catch (e: Exception) {
             lastDiag = raw.take(200)
         }
     }
 
     /**
-     * Lấy thông tin video qua trình duyệt nhúng chạy NGẦM (không hiện gì).
-     * Chỉ nhận dữ liệu có ĐÚNG mã video bạn dán, nên không thể tải nhầm quảng cáo.
+     * Lấy thông tin video qua trình duyệt nhúng.
+     * Bước 1 chạy NGẦM. Nếu Douyin không trả dữ liệu, bước 2 mở cửa sổ để bạn hoàn thành xác minh (nếu có);
+     * app tự lấy video và đóng cửa sổ ngay khi dữ liệu về. Chỉ nhận dữ liệu có ĐÚNG mã video bạn dán.
      */
     private fun fetchViaWebView(id: String): WebResult {
-        setStatus("Douyin - cách 2: đang lấy thông tin video (chạy ngầm, có thể mất ~30 giây)...")
-        runWebStage(id, 35)?.let { return it }
+        setStatus("Douyin - cách 2: đang lấy thông tin video (chạy ngầm, ~20 giây)...")
+        runWebStage(id, false, 20)?.let { return it }
         if (cancelled) throw IOException("cancelled")
-        val head = if (lastGated)
-            "Douyin đang chặn bằng xác minh/đăng nhập. Bấm \"Xác minh / đăng nhập Douyin\" bên dưới, làm theo trên trang rồi tải lại. "
-        else
-            "Douyin chưa trả dữ liệu video. Có thể cần bấm \"Xác minh / đăng nhập Douyin\" bên dưới. "
-        throw IOException(head + "[Chẩn đoán: " + lastDiag + "]")
+        setStatus("Douyin - cách 2: mở cửa sổ Douyin. Nếu thấy yêu cầu xác minh, hãy hoàn thành; app sẽ tự lấy video khi xong...")
+        runWebStage(id, true, 180)?.let { return it }
+        if (cancelled) throw IOException("cancelled")
+        val msg = when {
+            lastUserClosed -> "Bạn đã đóng cửa sổ trước khi Douyin trả dữ liệu video."
+            lastGated -> "Douyin yêu cầu xác minh nhưng chưa hoàn thành."
+            lastLoading -> "Trang Douyin kẹt ở bước \"đang tải dữ liệu video\" (không thấy yêu cầu xác minh)."
+            else -> "Douyin chưa trả dữ liệu video."
+        }
+        throw IOException("$msg [Chẩn đoán: $lastDiag]")
     }
 
-    private fun runWebStage(id: String, timeoutSec: Long): WebResult? {
+    private fun runWebStage(id: String, visible: Boolean, timeoutSec: Long): WebResult? {
         val latch = CountDownLatch(1)
         val urls = mutableListOf<String>()
         val videoIds = linkedSetOf<String>()
         var title: String? = null
         var rdDone = false
         var webRef: WebView? = null
+        var dialogRef: Dialog? = null
+        var closedByUser = false
         val endAt = System.currentTimeMillis() + timeoutSec * 1000
         lastDiag = ""
         lastGated = false
+        lastLoading = false
+        lastUserClosed = false
 
+        val hookOk = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        // Có hook thì chỉ lắng nghe yêu cầu của chính trang; không tự gọi API (dễ bị treo).
         val fetchUrl = "/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=$id"
-        val jsPoll = JS_POLL.replace("__FETCH__", fetchUrl)
+        val jsPoll = JS_POLL.replace("__FETCH__", fetchUrl).replace("__DOFETCH__", if (hookOk) "false" else "true")
 
         runOnUiThread {
             val web = WebView(this).apply {
@@ -1091,14 +1048,53 @@ class MainActivity : AppCompatActivity() {
                 webViewClient = WebViewClient()
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             }
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            if (hookOk) {
                 try { WebViewCompat.addDocumentStartJavaScript(web, JS_HOOK, setOf("*")) } catch (_: Exception) {}
             }
             web.loadUrl("https://www.douyin.com/video/$id")
             webRef = web
-            // Ẩn hoàn toàn: đặt ngoài màn hình
-            addContentView(web, ViewGroup.LayoutParams(1280, 720))
-            web.translationX = -4000f
+
+            if (visible) {
+                val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+                val layout = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(cBg)
+                }
+                val info = TextView(this).apply {
+                    text = "Douyin có thể yêu cầu xác minh (kéo thanh trượt / chọn hình). Hãy hoàn thành nếu thấy — " +
+                        "app sẽ tự lấy video và đóng cửa sổ này. Mẹo: đăng nhập Douyin một lần có thể giúp lần sau ít phải xác minh hơn."
+                    setTextColor(cText)
+                    textSize = 13f
+                    setPadding(dp(16), dp(12), dp(16), dp(12))
+                }
+                val reloadBtn = Button(this).apply {
+                    text = "Tải lại trang"
+                    setOnClickListener { web.reload() }
+                }
+                styleButton(reloadBtn, rounded(Color.TRANSPARENT, 0, cStroke), cText, 0, 50, 14f)
+                val cancelBtn = Button(this).apply {
+                    text = "Hủy"
+                    setOnClickListener { dialog.dismiss() }
+                }
+                styleButton(cancelBtn, rounded(cDanger, 0), Color.WHITE, 0, 50, 14f)
+                val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                btnRow.addView(reloadBtn, weightLp())
+                btnRow.addView(cancelBtn, weightLp())
+                layout.addView(info)
+                layout.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                layout.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                dialog.setContentView(layout)
+                dialog.setOnDismissListener {
+                    if (urls.isEmpty()) closedByUser = true
+                    latch.countDown()
+                }
+                dialog.show()
+                dialogRef = dialog
+            } else {
+                // Ẩn hoàn toàn: đặt ngoài màn hình
+                addContentView(web, ViewGroup.LayoutParams(1280, 720))
+                web.translationX = -4000f
+            }
 
             val handler = Handler(Looper.getMainLooper())
             val poll = object : Runnable {
@@ -1146,9 +1142,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         latch.await(timeoutSec + 15, TimeUnit.SECONDS)
+        lastUserClosed = closedByUser
         runOnUiThread {
             saveCookies()
             CookieManager.getInstance().flush()
+            try { dialogRef?.dismiss() } catch (_: Exception) {}
             webRef?.let { (it.parent as? ViewGroup)?.removeView(it); it.destroy() }
         }
         if (cancelled) throw IOException("cancelled")
@@ -1171,8 +1169,8 @@ class MainActivity : AppCompatActivity() {
         return list.distinctBy { it.url }.take(10)
     }
 
-    private fun probeSize(c: Cand): Long = try {
-        val conn = openConn(c.url, "https://www.douyin.com/", c.ua)
+    private fun probeSize(c: Cand, cookie: String?): Long = try {
+        val conn = openConn(c.url, "https://www.douyin.com/", c.ua, cookie)
         val n = conn.contentLengthLong
         conn.disconnect()
         n
@@ -1182,11 +1180,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Hỏi dung lượng từng bản và chọn bản lớn nhất (thường là chất lượng cao nhất). */
-    private fun pickBest(cands: List<Cand>): Pair<Cand, Long>? {
+    private fun pickBest(cands: List<Cand>, cookie: String?): Pair<Cand, Long>? {
         var best: Cand? = null
         var bestSize = -1L
         for (c in cands) {
-            val size = probeSize(c)
+            val size = probeSize(c, cookie)
             if (size > bestSize) { best = c; bestSize = size }
         }
         val b = best ?: return null
@@ -1194,10 +1192,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun downloadDirect(
-        url: String, target: File, referer: String? = null, ua: String = mobileUa,
+        url: String, target: File, referer: String? = null, ua: String = mobileUa, cookie: String? = null,
         onProgress: (Int) -> Unit
     ) {
-        val conn = openConn(url, referer, ua)
+        val conn = openConn(url, referer, ua, cookie)
         val total = conn.contentLengthLong
         conn.inputStream.use { input ->
             target.outputStream().use { out ->
@@ -1213,6 +1211,85 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------------- Douyin: ttwid (cookie ẩn danh, không cần tài khoản)
+
+    private val ttwidBody =
+        "{\"region\":\"cn\",\"aid\":1768,\"needFid\":false,\"service\":\"www.ixigua.com\"," +
+            "\"migrate_info\":{\"ticket\":\"\",\"source\":\"node\"},\"cbUrlProtocol\":\"https\",\"union\":true}"
+
+    private fun registerTtwid(): String {
+        val conn = URL("https://ttwid.bytedance.com/ttwid/union/register/").openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.connectTimeout = 15000
+        conn.readTimeout = 20000
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("User-Agent", mobileUa)
+        conn.outputStream.use { it.write(ttwidBody.toByteArray(Charsets.UTF_8)) }
+        if (conn.responseCode != 200) throw IOException("đăng ký ttwid lỗi HTTP ${conn.responseCode}")
+        try { conn.inputStream.use { it.readBytes() } } catch (_: Exception) {}
+        for ((k, v) in conn.headerFields) {
+            if (k != null && k.equals("set-cookie", true)) {
+                for (c in v) Regex("ttwid=([^;]+)").find(c)?.let { return it.groupValues[1] }
+            }
+        }
+        throw IOException("máy chủ không trả ttwid")
+    }
+
+    /** ttwid dùng được khoảng 1 năm; lưu lại để lần sau khỏi đăng ký. */
+    private fun ttwid(): String {
+        val f = File(filesDir, "ttwid.txt")
+        if (f.exists() && System.currentTimeMillis() - f.lastModified() < 150L * 24 * 3600 * 1000) {
+            val v = f.readText().trim()
+            if (v.isNotEmpty()) return v
+        }
+        val v = registerTtwid()
+        f.writeText(v)
+        return v
+    }
+
+    /**
+     * Cách 1: trang chia sẻ dành cho di động (iesdouyin.com).
+     * Trang này dựng sẵn link video trong HTML, chỉ cần cookie ttwid ẩn danh — không cần đăng nhập,
+     * không cần chữ ký a_bogus như API web của Douyin (thứ khiến yt-dlp luôn bị 403).
+     */
+    private fun resolveDouyinShare(id: String, cookie: String): WebResult {
+        val conn = openConn(
+            "https://www.iesdouyin.com/share/video/$id/",
+            referer = "https://www.iesdouyin.com/", ua = mobileUa, cookie = cookie
+        )
+        val html = conn.inputStream.bufferedReader().use { it.readText() }
+        val m = Regex("window\\._ROUTER_DATA\\s*=\\s*").find(html)
+            ?: throw IOException("trang chia sẻ không có dữ liệu (${html.length} ký tự)")
+        val start = m.range.last + 1
+        val end = html.indexOf("</script>", start)
+        if (end < 0) throw IOException("dữ liệu trang bị cắt")
+        val json = JSONObject(html.substring(start, end).trim().removeSuffix(";"))
+
+        val item = findItem(json) ?: throw IOException("không có dữ liệu video (" + diagnose(json) + ")")
+        val urls = mutableListOf<String>()
+        val ids = linkedSetOf<String>()
+        val title = absorbDetail(item, urls, ids)
+        if (urls.isEmpty()) throw IOException("không có link phát trong dữ liệu")
+        // playwm = bản có watermark, play = bản gốc
+        return WebResult(urls.map { it.replace("playwm", "play") }.distinct(), ids, title)
+    }
+
+    /** Chọn bản nặng nhất rồi tải về. */
+    private fun downloadBest(web: WebResult, id: String, dir: File, cookie: String?, onProgress: (Int) -> Unit) {
+        setStatus("Đang chọn bản chất lượng cao nhất...")
+        val best = pickBest(buildCandidates(web), cookie)
+            ?: throw IOException("không tải được bản nào trong ${web.urls.size} link")
+        val title = (web.title ?: "")
+            .replace(Regex("[^\\p{L}\\p{N} _\\-()]"), "")
+            .trim().take(50).ifEmpty { "douyin" }
+        setStatus("Đang tải bản ${best.second / 1024 / 1024} MB...")
+        downloadDirect(
+            best.first.url, File(dir, "$title [$id].mp4"),
+            referer = "https://www.douyin.com/", ua = best.first.ua, cookie = cookie, onProgress = onProgress
+        )
     }
 
     // ---------------------------------------------------------------- Lưu vào Thư viện
@@ -1260,6 +1337,7 @@ class MainActivity : AppCompatActivity() {
         }
         val dir = File(cacheDir, "dl").apply { deleteRecursively(); mkdirs() }
         cancelled = false
+        lastDouyinId = null
         setDownloadEnabled(false)
         stopButton.visibility = View.VISIBLE
         resultRow.visibility = View.GONE
@@ -1277,35 +1355,36 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (url.contains("douyin")) {
-                    // Cách 1: đọc trang chia sẻ
+                    val id = try {
+                        douyinId(url)
+                    } catch (e: Exception) {
+                        if (cancelled) throw e
+                        throw IOException("Không mở được link Douyin: ${e.message}")
+                    }
+                    lastDouyinId = id
+
+                    // Cách 1: trang chia sẻ di động + ttwid (không cần đăng nhập, không cần thao tác)
+                    var ttwidCookie: String? = null
                     try {
-                        setStatus("Douyin - cách 1: đọc trang chia sẻ...")
-                        val v = resolveDouyin(url)
-                        downloadDirect(v.playUrl, File(dir, "${v.title} [${v.id}].mp4"), onProgress = progress)
+                        setStatus("Douyin - cách 1: trang chia sẻ...")
+                        val ck = "ttwid=" + ttwid()
+                        ttwidCookie = ck
+                        val web = resolveDouyinShare(id, ck)
+                        downloadBest(web, id, dir, ck, progress)
                         done = true
                     } catch (e: Exception) {
                         if (cancelled) throw e
                         errors.add("Cách 1: ${e.message}")
                         dir.listFiles()?.forEach { f -> f.delete() }
+                        // ttwid có thể đã hỏng/hết hạn: xóa để lần sau đăng ký lại
+                        File(filesDir, "ttwid.txt").delete()
                     }
 
                     // Cách 2: trình duyệt ngầm, chỉ nhận video đúng mã
                     if (!done) {
                         try {
-                            val id = douyinId(url)
-                            lastDouyinId = id
                             val web = fetchViaWebView(id)
-                            setStatus("Đang chọn bản chất lượng cao nhất...")
-                            val (best, size) = pickBest(buildCandidates(web))
-                                ?: throw IOException("Không có link video nào tải được")
-                            val title = (web.title ?: "")
-                                .replace(Regex("[^\\p{L}\\p{N} _\\-()]"), "")
-                                .trim().take(50).ifEmpty { "douyin" }
-                            setStatus("Đang tải bản ${size / 1024 / 1024} MB...")
-                            downloadDirect(
-                                best.url, File(dir, "$title [$id].mp4"),
-                                referer = "https://www.douyin.com/", ua = best.ua, onProgress = progress
-                            )
+                            downloadBest(web, id, dir, ttwidCookie, progress)
                             done = true
                         } catch (e: Exception) {
                             if (cancelled) throw e
@@ -1318,7 +1397,8 @@ class MainActivity : AppCompatActivity() {
                 // Cách cuối: yt-dlp
                 if (!done) {
                     if (url.contains("douyin")) setStatus("Douyin - cách 3: yt-dlp...")
-                    val req = YoutubeDLRequest(url).apply {
+                    val ytUrl = lastDouyinId?.let { "https://www.douyin.com/video/$it" } ?: url
+                    val req = YoutubeDLRequest(ytUrl).apply {
                         addOption("-o", "${dir.absolutePath}/%(title).80s [%(id)s].%(ext)s")
                         addOption("--no-playlist")
                         if (url.contains("douyin")) {
@@ -1369,7 +1449,8 @@ class MainActivity : AppCompatActivity() {
                     dir.deleteRecursively()
                     setStatus("Đã dừng tải.")
                 } else {
-                    errors.add("yt-dlp: ${e.message}")
+                    val tag = if (errors.isEmpty()) "Lỗi" else "yt-dlp"
+                    errors.add("$tag: ${e.message?.take(220)}")
                     setStatus("Lỗi:\n" + errors.joinToString("\n"))
                 }
             } finally {
