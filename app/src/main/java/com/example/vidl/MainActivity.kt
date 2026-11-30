@@ -1,32 +1,48 @@
 package com.example.vidl
 
+import android.Manifest
 import android.app.Dialog
+import android.app.RecoverableSecurityException
 import android.content.ClipboardManager
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.database.Cursor
+import android.text.TextUtils
+import android.text.format.DateFormat
+import android.text.format.Formatter
+import android.util.Size
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.*
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -43,6 +59,108 @@ import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+// ---------------------------------------------------------------- JavaScript chạy trong trang Douyin
+
+/** Chèn từ đầu trang: ghi lại phản hồi của chính trang khi nó tự gọi API chi tiết video. */
+private const val JS_HOOK = """
+(function(){
+  if(window.__vdHooked) return;
+  window.__vdHooked=1; window.__vdLog=[]; window.__vdCap='';
+  function note(u,s,l){
+    try{
+      window.__vdLog.push(String(u).split('?')[0].slice(-48)+':'+s+':'+l);
+      if(window.__vdLog.length>25) window.__vdLog.shift();
+    }catch(e){}
+  }
+  var of=window.fetch;
+  if(of){
+    window.fetch=function(){
+      var a=arguments; var u=(a[0]&&a[0].url)||a[0];
+      return of.apply(this,a).then(function(r){
+        try{
+          var su=String(u);
+          if(su.indexOf('/aweme/')>=0){
+            r.clone().text().then(function(t){
+              note(su,r.status,t.length);
+              if(su.indexOf('aweme/detail')>=0 && t.length>50) window.__vdCap=t;
+            });
+          }
+        }catch(e){}
+        return r;
+      });
+    };
+  }
+  var oo=XMLHttpRequest.prototype.open, os=XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open=function(m,u){ this.__u=u; return oo.apply(this,arguments); };
+  XMLHttpRequest.prototype.send=function(){
+    var x=this;
+    x.addEventListener('load',function(){
+      try{
+        var u=String(x.__u||'');
+        if(u.indexOf('/aweme/')>=0){
+          var t=(x.responseType===''||x.responseType==='text')?x.responseText:'';
+          note(u,x.status,t.length);
+          if(u.indexOf('aweme/detail')>=0 && t.length>50) window.__vdCap=t;
+        }
+      }catch(e){}
+    });
+    return os.apply(this,arguments);
+  };
+})();
+"""
+
+/** Hỏi trang mỗi giây: có dữ liệu chi tiết video chưa? (__FETCH__ được thay bằng đường dẫn API). */
+private const val JS_POLL = """
+(function(){
+  try{
+    if(location.hostname.indexOf('douyin.com')>=0 && document.readyState==='complete'){
+      var st=window.__vdState||0;
+      if(st===0 || (st===3 && (window.__vdTries||0)<3)){
+        window.__vdState=1; window.__vdTries=(window.__vdTries||0)+1; window.__vdres='';
+        fetch('__FETCH__',{credentials:'include'})
+          .then(function(r){return r.text();})
+          .then(function(t){window.__vdres=t; window.__vdState=2;})
+          .catch(function(){window.__vdState=3;});
+      }
+    }
+  }catch(e){}
+  var out='';
+  if(window.__vdCap){ out=window.__vdCap; window.__vdCap=''; }
+  else if(window.__vdState===2){ out=window.__vdres||''; window.__vdres=''; window.__vdState=out?4:3; }
+  return JSON.stringify({rd:!!document.getElementById('RENDER_DATA'),api:out});
+})()
+"""
+
+private const val JS_RD = """
+(function(){
+  try{
+    var e=document.getElementById('RENDER_DATA');
+    return e?decodeURIComponent(e.textContent):'';
+  }catch(x){return '';}
+})()
+"""
+
+/** Thu thập thông tin trang để chẩn đoán khi không lấy được video. */
+private const val JS_DIAG = """
+(function(){
+  try{
+    var t=((document.body&&document.body.innerText)||'').replace(/\s+/g,' ').slice(0,90);
+    var h=(document.documentElement.outerHTML||'');
+    var flags=[];
+    if(/captcha|verify_|验证/i.test(h)) flags.push('verify');
+    if(/登录|扫码登录|Log in/i.test(t)) flags.push('login');
+    return JSON.stringify({
+      title:(document.title||'').slice(0,40),
+      href:location.href.slice(0,70),
+      text:t, flags:flags,
+      log:(window.__vdLog||[]).slice(-5),
+      rd:!!document.getElementById('RENDER_DATA'),
+      st:window.__vdState||0
+    });
+  }catch(e){return 'diag-error';}
+})()
+"""
+
 class MainActivity : AppCompatActivity() {
 
     private lateinit var input: EditText
@@ -52,9 +170,22 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cookieButton: Button
     private lateinit var bar: ProgressBar
     private lateinit var status: TextView
+    private lateinit var resultRow: LinearLayout
+
+    private lateinit var downloadPage: LinearLayout
+    private lateinit var filesPage: LinearLayout
+    private lateinit var tabDl: Button
+    private lateinit var tabFiles: Button
+    private lateinit var filesList: LinearLayout
+    private lateinit var filesSummary: TextView
 
     @Volatile private var cancelled = false
     @Volatile private var currentProcessId: String? = null
+    @Volatile private var lastDouyinId: String? = null
+    @Volatile private var lastDiag: String = ""
+    @Volatile private var lastGated: Boolean = false
+    private var lastSaved: FileItem? = null
+    private var askedPerm = false
 
     private val desktopUa =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -72,6 +203,11 @@ class MainActivity : AppCompatActivity() {
     private val cAccent = Color.parseColor("#FF3B6B")
     private val cAccent2 = Color.parseColor("#6B4BFF")
     private val cDanger = Color.parseColor("#E5484D")
+
+    private val permLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refreshFiles() }
+    private val deleteLauncher =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { refreshFiles() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -105,10 +241,11 @@ class MainActivity : AppCompatActivity() {
     private fun handleShare(i: Intent?) {
         if (i?.action == Intent.ACTION_SEND) {
             i.getStringExtra(Intent.EXTRA_TEXT)?.let { input.setText(it) }
+            showTab(0)
         }
     }
 
-    // ---------------------------------------------------------------- Giao diện
+    // ---------------------------------------------------------------- Giao diện (chung)
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -138,9 +275,20 @@ class MainActivity : AppCompatActivity() {
         b.minimumHeight = dp(heightDp)
     }
 
+    private fun smallButton(text: String, color: Int, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            setOnClickListener { onClick() }
+            styleButton(this, rounded(Color.TRANSPARENT, 10, cStroke), color, 10, 36, 13f)
+            setPadding(dp(6), 0, dp(6), 0)
+        }
+
     private fun lp(top: Int = 0): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { topMargin = dp(top) }
+
+    private fun weightLp(endMarginDp: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(endMarginDp) }
 
     private fun label(text: String): TextView = TextView(this).apply {
         this.text = text
@@ -196,7 +344,50 @@ class MainActivity : AppCompatActivity() {
         header.addView(titleBox, LinearLayout.LayoutParams(0, wrap, 1f).apply { marginStart = dp(14) })
         root.addView(header, lp())
 
-        // Thẻ nhập link
+        // Thanh tab
+        tabDl = Button(this).apply { text = "Tải xuống"; setOnClickListener { showTab(0) } }
+        tabFiles = Button(this).apply { text = "Đã tải"; setOnClickListener { showTab(1) } }
+        val tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tabBar.addView(tabDl, weightLp(8))
+        tabBar.addView(tabFiles, weightLp())
+        root.addView(tabBar, lp(20))
+
+        downloadPage = buildDownloadPage()
+        filesPage = buildFilesPage()
+        root.addView(downloadPage, lp(16))
+        root.addView(filesPage, lp(16))
+
+        setContentView(ScrollView(this).apply {
+            setBackgroundColor(cBg)
+            isFillViewport = true
+            addView(root)
+        })
+        showTab(0)
+    }
+
+    private fun showTab(index: Int) {
+        val sel = index == 0
+        downloadPage.visibility = if (sel) View.VISIBLE else View.GONE
+        filesPage.visibility = if (sel) View.GONE else View.VISIBLE
+        styleTab(tabDl, sel)
+        styleTab(tabFiles, !sel)
+        if (!sel) {
+            ensureMediaPermission()
+            refreshFiles()
+        }
+    }
+
+    private fun styleTab(b: Button, selected: Boolean) {
+        if (selected) styleButton(b, gradient(12), Color.WHITE, 12, 44, 14f)
+        else styleButton(b, rounded(Color.TRANSPARENT, 12, cStroke), cSub, 12, 44, 14f)
+    }
+
+    // ---------------------------------------------------------------- Trang "Tải xuống"
+
+    private fun buildDownloadPage(): LinearLayout {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(cCard, 18, cStroke)
@@ -223,29 +414,27 @@ class MainActivity : AppCompatActivity() {
         }
         styleButton(clearButton, rounded(Color.TRANSPARENT, 12, cStroke), cText, 12, 44, 15f)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(pasteButton, LinearLayout.LayoutParams(0, wrap, 1f).apply { marginEnd = dp(8) })
-        row.addView(clearButton, LinearLayout.LayoutParams(0, wrap, 1f))
+        row.addView(pasteButton, weightLp(8))
+        row.addView(clearButton, weightLp())
         card.addView(label("LINK VIDEO"))
         card.addView(input, lp(4))
         card.addView(row, lp(4))
-        root.addView(card, lp(22))
+        page.addView(card, lp())
 
-        // Tùy chọn
         audioOnly = CheckBox(this).apply {
             text = "Chỉ tải âm thanh (MP3)"
             setTextColor(cText)
             buttonTintList = ColorStateList.valueOf(cAccent)
         }
-        root.addView(audioOnly, lp(10))
+        page.addView(audioOnly, lp(10))
 
-        // Nút chính
         button = Button(this).apply {
             text = "Tải xuống"
             setOnClickListener { startDownload() }
         }
         styleButton(button, gradient(16), Color.WHITE, 16, 56, 17f)
         setDownloadEnabled(false)
-        root.addView(button, lp(10))
+        page.addView(button, lp(10))
 
         stopButton = Button(this).apply {
             text = "Dừng tải"
@@ -253,15 +442,14 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { stopDownload() }
         }
         styleButton(stopButton, rounded(cDanger, 16), Color.WHITE, 16, 52, 16f)
-        root.addView(stopButton, lp(10))
+        page.addView(stopButton, lp(10))
 
-        // Tiến trình + trạng thái
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progressTintList = ColorStateList.valueOf(cAccent)
             progressBackgroundTintList = ColorStateList.valueOf(cStroke)
         }
-        root.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(18) })
+        page.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(18) })
 
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -276,200 +464,34 @@ class MainActivity : AppCompatActivity() {
         }
         statusCard.addView(label("TRẠNG THÁI"))
         statusCard.addView(status, lp(6))
-        root.addView(statusCard, lp(14))
+        page.addView(statusCard, lp(14))
 
-        // Nút xác minh Douyin
+        // Hàng nút hiện sau khi tải xong: phát video / mở thư mục
+        resultRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+        }
+        val playBtn = Button(this).apply {
+            text = "Phát video"
+            setOnClickListener { lastSaved?.let { playItem(it) } }
+        }
+        styleButton(playBtn, gradient(14), Color.WHITE, 14, 48, 15f)
+        val folderBtn = Button(this).apply {
+            text = "Mở thư mục"
+            setOnClickListener { openFolder(lastSaved?.audio ?: false) }
+        }
+        styleButton(folderBtn, rounded(Color.TRANSPARENT, 14, cStroke), cText, 14, 48, 15f)
+        resultRow.addView(playBtn, weightLp(8))
+        resultRow.addView(folderBtn, weightLp())
+        page.addView(resultRow, lp(12))
+
         cookieButton = Button(this).apply {
             text = "Xác minh / đăng nhập Douyin (làm 1 lần nếu Douyin báo lỗi)"
             setOnClickListener { openCookieDialog() }
         }
         styleButton(cookieButton, rounded(Color.TRANSPARENT, 14, cStroke), cSub, 14, 48, 13f)
-        root.addView(cookieButton, lp(18))
-
-        val downloadScroll = ScrollView(this).apply {
-            setBackgroundColor(cBg)
-            isFillViewport = true
-            addView(root)
-        }
-        val fileScroll = ScrollView(this).apply {
-            setBackgroundColor(cBg)
-            isFillViewport = true
-        }
-        val content = FrameLayout(this).apply {
-            addView(downloadScroll, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            fileScroll.visibility = View.GONE
-            addView(fileScroll, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        }
-        val tabDownload = Button(this).apply { text = "Tải video" }
-        val tabFiles = Button(this).apply { text = "Tệp đã tải" }
-        styleButton(tabDownload, gradient(12), Color.WHITE, 12, 44, 14f)
-        styleButton(tabFiles, rounded(cCard, 12, cStroke), cText, 12, 44, 14f)
-        val tabs = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(tabDownload, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(6) })
-            addView(tabFiles, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginStart = dp(6) })
-        }
-        tabDownload.setOnClickListener {
-            downloadScroll.visibility = View.VISIBLE
-            fileScroll.visibility = View.GONE
-            tabDownload.background = ripple(gradient(12), 12)
-            tabFiles.background = ripple(rounded(cCard, 12, cStroke), 12)
-        }
-        tabFiles.setOnClickListener {
-            downloadScroll.visibility = View.GONE
-            fileScroll.visibility = View.VISIBLE
-            tabFiles.background = ripple(gradient(12), 12)
-            tabDownload.background = ripple(rounded(cCard, 12, cStroke), 12)
-            buildFileManager(fileScroll)
-        }
-        val main = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(8))
-            setBackgroundColor(cBg)
-            addView(tabs)
-            addView(content, LinearLayout.LayoutParams(0, 0, 1f))
-        }
-        setContentView(main)
-    }
-
-    // ---------------------------------------------------------------- Quản lý tệp đã tải
-
-    private fun buildFileManager(scroll: ScrollView) {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(12), dp(8), dp(20))
-        }
-        val heading = TextView(this).apply {
-            text = "Video / âm thanh đã tải"
-            setTextColor(cText); textSize = 20f; typeface = Typeface.DEFAULT_BOLD
-        }
-        panel.addView(heading)
-        val refresh = Button(this).apply {
-            text = "Làm mới danh sách"
-            setOnClickListener { buildFileManager(scroll) }
-        }
-        styleButton(refresh, rounded(cCard, 12, cStroke), cText, 12, 44, 14f)
-        panel.addView(refresh, lp(8))
-        val browse = Button(this).apply {
-            text = "Mở / chọn thư mục Movies/VideoDL"
-            setOnClickListener {
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-                val folderUri = android.provider.DocumentsContract.buildDocumentUri(
-                    "com.android.externalstorage.documents", "primary:Movies/VideoDL")
-                intent.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, folderUri)
-                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                try { startActivity(intent) } catch (_: Exception) {
-                    Toast.makeText(this@MainActivity, "Không mở được trình quản lý tệp", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-        styleButton(browse, rounded(Color.TRANSPARENT, 12, cStroke), cSub, 12, 44, 13f)
-        panel.addView(browse, lp(6))
-
-        val items = queryDownloadedItems()
-        panel.addView(TextView(this).apply {
-            text = if (items.isEmpty()) "Chưa có tệp nào. Video tải về nằm trong Movies/VideoDL." else "Có ${items.size} tệp"
-            setTextColor(cSub); textSize = 13f
-        }, lp(12))
-        items.forEach { item ->
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = rounded(cCard, 14, cStroke)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-            }
-            val name = TextView(this).apply {
-                text = item.name; setTextColor(cText); textSize = 14f; typeface = Typeface.DEFAULT_BOLD
-            }
-            val meta = TextView(this).apply {
-                text = "${item.kind} · ${android.text.format.Formatter.formatFileSize(this@MainActivity, item.size)}"
-                setTextColor(cSub); textSize = 12f
-            }
-            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val open = Button(this).apply {
-                text = "Mở"
-                setOnClickListener { openDownloaded(item.uri, item.mime) }
-            }
-            val share = Button(this).apply {
-                text = "Chia sẻ"
-                setOnClickListener {
-                    val send = Intent(Intent.ACTION_SEND).apply {
-                        type = item.mime; putExtra(Intent.EXTRA_STREAM, item.uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    startActivity(Intent.createChooser(send, "Chia sẻ tệp"))
-                }
-            }
-            val delete = Button(this).apply {
-                text = "Xóa"
-                setOnClickListener {
-                    androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Xóa tệp?")
-                        .setMessage(item.name)
-                        .setNegativeButton("Hủy", null)
-                        .setPositiveButton("Xóa") { _, _ ->
-                            try {
-                                contentResolver.delete(item.uri, null, null)
-                                Toast.makeText(this@MainActivity, "Đã xóa", Toast.LENGTH_SHORT).show()
-                                buildFileManager(scroll)
-                            } catch (e: Exception) {
-                                Toast.makeText(this@MainActivity, "Không xóa được: ${e.message}", Toast.LENGTH_LONG).show()
-                            }
-                        }.show()
-                }
-            }
-            listOf(open, share, delete).forEach { b ->
-                styleButton(b, rounded(Color.TRANSPARENT, 10, cStroke), cText, 10, 40, 12f)
-                actions.addView(b, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) })
-            }
-            card.addView(name); card.addView(meta, lp(3)); card.addView(actions, lp(8))
-            panel.addView(card, lp(8))
-        }
-        scroll.removeAllViews()
-        scroll.addView(panel)
-    }
-
-    private data class DownloadedItem(val uri: android.net.Uri, val name: String, val mime: String, val size: Long, val kind: String)
-
-    private fun queryDownloadedItems(): List<DownloadedItem> {
-        val result = mutableListOf<DownloadedItem>()
-        val videoProjection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.SIZE)
-        val audioProjection = videoProjection
-        val collections = listOf(
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "Video",
-            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "Âm thanh"
-        )
-        collections.forEach { (collection, kind) ->
-            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-            val args = arrayOf("%VideoDL%")
-            try {
-                contentResolver.query(collection, videoProjection, selection, args,
-                    "${MediaStore.MediaColumns.DATE_ADDED} DESC")?.use { c ->
-                    val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                    val nameCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-                    val mimeCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
-                    val sizeCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
-                    while (c.moveToNext()) {
-                        val uri = android.content.ContentUris.withAppendedId(collection, c.getLong(idCol))
-                        result.add(DownloadedItem(uri, c.getString(nameCol) ?: "Tệp", c.getString(mimeCol) ?: "*/*",
-                            c.getLong(sizeCol), kind))
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        return result.sortedByDescending { it.name.lowercase() }
-    }
-
-    private fun openDownloaded(uri: android.net.Uri, mime: String) {
-        try {
-            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            startActivity(intent)
-        } catch (_: Exception) {
-            Toast.makeText(this, "Không có ứng dụng phù hợp để mở tệp", Toast.LENGTH_SHORT).show()
-        }
+        page.addView(cookieButton, lp(18))
+        return page
     }
 
     private fun pasteFromClipboard() {
@@ -485,6 +507,243 @@ class MainActivity : AppCompatActivity() {
 
     private fun setStatus(s: String) = runOnUiThread { status.text = s }
 
+    // ---------------------------------------------------------------- Trang "Đã tải" (quản lý file)
+
+    private class FileItem(
+        val uri: Uri, val name: String, val size: Long, val added: Long, val mime: String, val audio: Boolean
+    )
+
+    private fun buildFilesPage(): LinearLayout {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        filesSummary = TextView(this).apply {
+            text = ""
+            setTextColor(cText)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        top.addView(filesSummary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(smallButton("Làm mới", cText) { refreshFiles() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        page.addView(top, lp())
+
+        val folders = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val vBtn = Button(this).apply {
+            text = "Mở thư mục Video"
+            setOnClickListener { openFolder(false) }
+        }
+        styleButton(vBtn, gradient(12), Color.WHITE, 12, 44, 14f)
+        val aBtn = Button(this).apply {
+            text = "Mở thư mục Nhạc"
+            setOnClickListener { openFolder(true) }
+        }
+        styleButton(aBtn, rounded(Color.TRANSPARENT, 12, cStroke), cText, 12, 44, 14f)
+        folders.addView(vBtn, weightLp(8))
+        folders.addView(aBtn, weightLp())
+        page.addView(folders, lp(12))
+
+        filesList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(filesList, lp(8))
+        return page
+    }
+
+    private fun mediaPerms(): Array<String> =
+        if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO)
+        else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+
+    private fun ensureMediaPermission() {
+        val missing = mediaPerms().any { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing && !askedPerm) {
+            askedPerm = true
+            permLauncher.launch(mediaPerms())
+        }
+    }
+
+    private fun queryFiles(): List<FileItem> {
+        val out = mutableListOf<FileItem>()
+        val sets = listOf(
+            Triple(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), "Movies/VideoDL%", false),
+            Triple(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), "Music/VideoDL%", true)
+        )
+        val proj = arrayOf(
+            MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_ADDED, MediaStore.MediaColumns.MIME_TYPE
+        )
+        for ((base, like, audio) in sets) {
+            contentResolver.query(base, proj, MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?", arrayOf(like), null)?.use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        FileItem(
+                            ContentUris.withAppendedId(base, c.getLong(0)),
+                            c.getString(1) ?: "?", c.getLong(2), c.getLong(3),
+                            c.getString(4) ?: (if (audio) "audio/mpeg" else "video/mp4"), audio
+                        )
+                    )
+                }
+            }
+        }
+        return out.sortedByDescending { it.added }
+    }
+
+    private fun refreshFiles() {
+        if (!::filesList.isInitialized) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val items = try { queryFiles() } catch (e: Exception) { emptyList() }
+            withContext(Dispatchers.Main) { renderFiles(items) }
+        }
+    }
+
+    private fun renderFiles(items: List<FileItem>) {
+        filesList.removeAllViews()
+        val total = items.sumOf { it.size }
+        filesSummary.text =
+            if (items.isEmpty()) "Chưa có file nào"
+            else "${items.size} file · ${Formatter.formatFileSize(this, total)}"
+        if (items.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "Video bạn tải sẽ xuất hiện ở đây.\n\nNếu vừa cài lại app mà không thấy file cũ, " +
+                    "hãy bấm \"Làm mới\" và cấp quyền truy cập ảnh/video khi được hỏi."
+                setTextColor(cSub)
+                textSize = 14f
+                setPadding(dp(4), dp(12), dp(4), dp(12))
+            }
+            filesList.addView(empty, lp())
+            return
+        }
+        for (item in items) filesList.addView(fileRow(item), lp(10))
+    }
+
+    private fun fileRow(item: FileItem): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(cCard, 16, cStroke)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = rounded(cStroke, 12)
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BACKGROUND
+        }
+        card.addView(thumb, LinearLayout.LayoutParams(dp(76), dp(76)))
+
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val name = TextView(this).apply {
+            text = item.name
+            setTextColor(cText)
+            textSize = 14f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val kind = if (item.audio) "Âm thanh" else "Video"
+        val info = TextView(this).apply {
+            text = Formatter.formatFileSize(this@MainActivity, item.size) + " · " +
+                DateFormat.format("dd/MM HH:mm", item.added * 1000) + " · " + kind
+            setTextColor(cSub)
+            textSize = 12f
+        }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        actions.addView(smallButton("Phát", cText) { playItem(item) }, weightLp(6))
+        actions.addView(smallButton("Chia sẻ", cText) { shareItem(item) }, weightLp(6))
+        actions.addView(smallButton("Xóa", cDanger) { confirmDelete(item) }, weightLp())
+        col.addView(name)
+        col.addView(info, lp(2))
+        col.addView(actions, lp(8))
+        card.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val bmp = contentResolver.loadThumbnail(item.uri, Size(200, 200), null)
+                withContext(Dispatchers.Main) { thumb.setImageBitmap(bmp) }
+            } catch (_: Exception) {}
+        }
+        return card
+    }
+
+    private fun playItem(item: FileItem) {
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW).setDataAndType(item.uri, item.mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            )
+        } catch (e: Exception) {
+            Toast.makeText(this, "Không có ứng dụng nào mở được file này", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun shareItem(item: FileItem) {
+        try {
+            val i = Intent(Intent.ACTION_SEND).setType(item.mime)
+                .putExtra(Intent.EXTRA_STREAM, item.uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(i, "Chia sẻ"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Không chia sẻ được file này", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun confirmDelete(item: FileItem) {
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Xóa file?")
+            .setMessage(item.name)
+            .setNegativeButton("Hủy", null)
+            .setPositiveButton("Xóa") { _, _ -> deleteItem(item) }
+            .show()
+    }
+
+    private fun deleteItem(item: FileItem) {
+        try {
+            contentResolver.delete(item.uri, null, null)
+            if (lastSaved?.uri == item.uri) {
+                lastSaved = null
+                resultRow.visibility = View.GONE
+            }
+            refreshFiles()
+        } catch (e: SecurityException) {
+            // File do bản cài trước tạo ra: cần người dùng xác nhận xóa
+            try {
+                val sender = if (Build.VERSION.SDK_INT >= 30) {
+                    MediaStore.createDeleteRequest(contentResolver, listOf(item.uri)).intentSender
+                } else {
+                    (e as? RecoverableSecurityException)?.userAction?.actionIntent?.intentSender
+                }
+                if (sender != null) {
+                    deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                } else {
+                    Toast.makeText(this, "Không xóa được file này", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e2: Exception) {
+                Toast.makeText(this, "Không xóa được file này", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** Mở thư mục Movies/VideoDL (hoặc Music/VideoDL) bằng ứng dụng quản lý file của máy. */
+    private fun openFolder(audio: Boolean) {
+        val rel = (if (audio) "Music" else "Movies") + "/VideoDL"
+        val docUri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:$rel")
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            )
+        } catch (e: Exception) {
+            try {
+                startActivity(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                        .putExtra(DocumentsContract.EXTRA_INITIAL_URI, docUri)
+                )
+            } catch (e2: Exception) {
+                Toast.makeText(this, "Thư mục: $rel (trong bộ nhớ trong của máy)", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- Dừng tải
 
     private fun stopDownload() {
@@ -498,7 +757,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------------------------------------------------------------- Xác minh / cookies Douyin
+    // ---------------------------------------------------------------- Xác minh / đăng nhập Douyin
 
     private fun openCookieDialog() {
         val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
@@ -507,8 +766,8 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(cBg)
         }
         val info = TextView(this).apply {
-            text = "Hoàn thành xác minh của Douyin nếu trang yêu cầu (kéo thanh trượt / chọn hình). " +
-                "Khi trang đã hiện bình thường, bấm \"Xong\". Chỉ cần làm 1 lần."
+            text = "Nếu Douyin yêu cầu xác minh hoặc đăng nhập, hãy hoàn thành trên trang này. " +
+                "Khi video hiện bình thường, bấm \"Xong\", rồi quay lại bấm Tải xuống. Chỉ cần làm 1 lần."
             setTextColor(cText)
             textSize = 14f
             setPadding(dp(16), dp(14), dp(16), dp(14))
@@ -519,7 +778,8 @@ class MainActivity : AppCompatActivity() {
             settings.userAgentString = desktopUa
             webViewClient = WebViewClient()
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-            loadUrl("https://www.douyin.com")
+            val vid = lastDouyinId
+            loadUrl(if (vid != null) "https://www.douyin.com/video/$vid" else "https://www.douyin.com")
         }
         val done = Button(this).apply {
             text = "Xong"
@@ -528,7 +788,7 @@ class MainActivity : AppCompatActivity() {
                 CookieManager.getInstance().flush()
                 Toast.makeText(
                     this@MainActivity,
-                    if (n > 0) "Đã lưu phiên Douyin. Hãy thử tải lại!" else "Chưa có dữ liệu, đợi trang tải xong rồi thử lại",
+                    if (n > 0) "Đã lưu phiên Douyin. Hãy bấm Tải xuống lại!" else "Chưa có dữ liệu, đợi trang tải xong rồi thử lại",
                     Toast.LENGTH_LONG
                 ).show()
                 if (n > 0) dialog.dismiss()
@@ -544,29 +804,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveCookies(): Int {
-        val cm = CookieManager.getInstance()
-        val domains = listOf("https://www.douyin.com", "https://douyin.com", "https://www.iesdouyin.com")
-        val sb = StringBuilder("# Netscape HTTP Cookie File\\n")
+        val raw = CookieManager.getInstance().getCookie("https://www.douyin.com") ?: return 0
+        val sb = StringBuilder("# Netscape HTTP Cookie File\n")
         var n = 0
-        domains.forEach { url ->
-            val domain = when {
-                url.contains("iesdouyin") -> ".iesdouyin.com"
-                else -> ".douyin.com"
-            }
-            val raw = cm.getCookie(url) ?: return@forEach
-            raw.split(";").forEach { part ->
-                val kv = part.trim()
-                val idx = kv.indexOf('=')
-                if (idx > 0) {
-                    val name = kv.substring(0, idx).trim()
-                    val value = kv.substring(idx + 1).trim()
-                    if (name.isNotEmpty()) {
-                        // Netscape format: domain, include-subdomains, path, secure, expiry, name, value
-                        sb.append(domain).append("\\tTRUE\\t/\\tTRUE\\t0\\t")
-                            .append(name).append('\\t').append(value).append('\\n')
-                        n++
-                    }
-                }
+        raw.split(";").forEach { part ->
+            val kv = part.trim()
+            val idx = kv.indexOf('=')
+            if (idx > 0) {
+                sb.append(".douyin.com\tTRUE\t/\tFALSE\t2147483647\t")
+                    .append(kv.substring(0, idx)).append('\t')
+                    .append(kv.substring(idx + 1)).append('\n')
+                n++
             }
         }
         if (n > 0) File(filesDir, "cookies.txt").writeText(sb.toString())
@@ -639,8 +887,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun diagnose(json: JSONObject): String {
         val sb = StringBuilder()
-        val loader = json.optJSONObject("loaderData")
-        if (loader == null) return "không có loaderData"
+        val loader = json.optJSONObject("loaderData") ?: return "không có loaderData"
         for (key in loader.keys()) {
             val page = loader.optJSONObject(key)
             sb.append("[").append(key).append("] ")
@@ -788,18 +1035,37 @@ class MainActivity : AppCompatActivity() {
         return d.optString("desc")
     }
 
+    private fun summarizeDiag(raw: String) {
+        try {
+            val o = JSONObject(raw)
+            val flags = o.optJSONArray("flags")
+            val fl = mutableListOf<String>()
+            if (flags != null) for (i in 0 until flags.length()) fl.add(flags.optString(i))
+            lastGated = fl.isNotEmpty()
+            val log = o.optJSONArray("log")
+            val lg = mutableListOf<String>()
+            if (log != null) for (i in 0 until log.length()) lg.add(log.optString(i))
+            lastDiag = ("trang=\"" + o.optString("title") + "\"; cờ=" + fl.joinToString(",") +
+                "; rd=" + o.optBoolean("rd") + "; api=" + o.optInt("st") +
+                "; log=" + lg.joinToString(",") + "; chữ=\"" + o.optString("text") + "\"").take(420)
+        } catch (e: Exception) {
+            lastDiag = raw.take(200)
+        }
+    }
+
     /**
      * Lấy thông tin video qua trình duyệt nhúng chạy NGẦM (không hiện gì).
      * Chỉ nhận dữ liệu có ĐÚNG mã video bạn dán, nên không thể tải nhầm quảng cáo.
      */
     private fun fetchViaWebView(id: String): WebResult {
         setStatus("Douyin - cách 2: đang lấy thông tin video (chạy ngầm, có thể mất ~30 giây)...")
-        runWebStage(id, 40)?.let { return it }
+        runWebStage(id, 35)?.let { return it }
         if (cancelled) throw IOException("cancelled")
-        throw IOException(
-            "Douyin chưa trả dữ liệu video (có thể đang yêu cầu xác minh). " +
-                "Bấm nút \"Xác minh / đăng nhập Douyin\" bên dưới, hoàn thành 1 lần rồi tải lại."
-        )
+        val head = if (lastGated)
+            "Douyin đang chặn bằng xác minh/đăng nhập. Bấm \"Xác minh / đăng nhập Douyin\" bên dưới, làm theo trên trang rồi tải lại. "
+        else
+            "Douyin chưa trả dữ liệu video. Có thể cần bấm \"Xác minh / đăng nhập Douyin\" bên dưới. "
+        throw IOException(head + "[Chẩn đoán: " + lastDiag + "]")
     }
 
     private fun runWebStage(id: String, timeoutSec: Long): WebResult? {
@@ -810,24 +1076,11 @@ class MainActivity : AppCompatActivity() {
         var rdDone = false
         var webRef: WebView? = null
         val endAt = System.currentTimeMillis() + timeoutSec * 1000
+        lastDiag = ""
+        lastGated = false
 
-        // Gọi API chi tiết video ngay trong trang (trang tự ký yêu cầu), đồng thời kiểm tra dữ liệu RENDER_DATA.
         val fetchUrl = "/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=$id"
-        val jsPoll = "(function(){try{" +
-            "if(location.hostname.indexOf('douyin.com')>=0&&document.readyState==='complete'){" +
-            "var st=window.__vdState||0;" +
-            "if(st===0||(st===3&&(window.__vdTries||0)<3)){" +
-            "window.__vdState=1;window.__vdTries=(window.__vdTries||0)+1;window.__vdres='';" +
-            "fetch('" + fetchUrl + "',{credentials:'include'})" +
-            ".then(function(r){return r.text();})" +
-            ".then(function(t){window.__vdres=t;window.__vdState=2;})" +
-            ".catch(function(){window.__vdState=3;});}}" +
-            "}catch(e){}" +
-            "var out='';" +
-            "if(window.__vdState===2){out=window.__vdres||'';window.__vdres='';window.__vdState=out?4:3;}" +
-            "return JSON.stringify({rd:!!document.getElementById('RENDER_DATA'),api:out});})()"
-        val jsRd = "(function(){try{var e=document.getElementById('RENDER_DATA');" +
-            "return e?decodeURIComponent(e.textContent):'';}catch(x){return '';}})()"
+        val jsPoll = JS_POLL.replace("__FETCH__", fetchUrl)
 
         runOnUiThread {
             val web = WebView(this).apply {
@@ -837,8 +1090,11 @@ class MainActivity : AppCompatActivity() {
                 settings.userAgentString = desktopUa
                 webViewClient = WebViewClient()
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                loadUrl("https://www.douyin.com/video/$id")
             }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                try { WebViewCompat.addDocumentStartJavaScript(web, JS_HOOK, setOf("*")) } catch (_: Exception) {}
+            }
+            web.loadUrl("https://www.douyin.com/video/$id")
             webRef = web
             // Ẩn hoàn toàn: đặt ngoài màn hình
             addContentView(web, ViewGroup.LayoutParams(1280, 720))
@@ -847,8 +1103,13 @@ class MainActivity : AppCompatActivity() {
             val handler = Handler(Looper.getMainLooper())
             val poll = object : Runnable {
                 override fun run() {
-                    if (cancelled || latch.count == 0L || System.currentTimeMillis() > endAt) {
-                        latch.countDown(); return
+                    if (cancelled || latch.count == 0L) { latch.countDown(); return }
+                    if (System.currentTimeMillis() > endAt) {
+                        web.evaluateJavascript(JS_DIAG) { raw ->
+                            summarizeDiag(jsString(raw))
+                            latch.countDown()
+                        }
+                        return
                     }
                     web.evaluateJavascript(jsPoll) { raw ->
                         var hasRd = false
@@ -868,7 +1129,7 @@ class MainActivity : AppCompatActivity() {
                             latch.countDown()
                         } else if (hasRd && !rdDone) {
                             rdDone = true
-                            web.evaluateJavascript(jsRd) { raw2 ->
+                            web.evaluateJavascript(JS_RD) { raw2 ->
                                 try {
                                     val d = findAwemeById(JSONObject(jsString(raw2)), id)
                                     if (d != null) absorbDetail(d, urls, videoIds)?.let { title = it }
@@ -884,7 +1145,7 @@ class MainActivity : AppCompatActivity() {
             handler.postDelayed(poll, 3000)
         }
 
-        latch.await(timeoutSec + 10, TimeUnit.SECONDS)
+        latch.await(timeoutSec + 15, TimeUnit.SECONDS)
         runOnUiThread {
             saveCookies()
             CookieManager.getInstance().flush()
@@ -956,7 +1217,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- Lưu vào Thư viện
 
-    private fun saveToGallery(file: File): Boolean {
+    private fun saveToGallery(file: File): FileItem? {
         val mime = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(file.extension.lowercase()) ?: "video/mp4"
         val isAudio = mime.startsWith("audio")
@@ -974,18 +1235,18 @@ class MainActivity : AppCompatActivity() {
             put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val uri = contentResolver.insert(collection, values) ?: return false
+        val uri = contentResolver.insert(collection, values) ?: return null
         return try {
             contentResolver.openOutputStream(uri)?.use { out ->
                 file.inputStream().use { it.copyTo(out) }
-            } ?: return false
+            } ?: return null
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             contentResolver.update(uri, values, null, null)
-            true
+            FileItem(uri, file.name, file.length(), System.currentTimeMillis() / 1000, mime, isAudio)
         } catch (e: Exception) {
             contentResolver.delete(uri, null, null)
-            false
+            null
         }
     }
 
@@ -998,10 +1259,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val dir = File(cacheDir, "dl").apply { deleteRecursively(); mkdirs() }
-        val wantAudio = audioOnly.isChecked
         cancelled = false
         setDownloadEnabled(false)
         stopButton.visibility = View.VISIBLE
+        resultRow.visibility = View.GONE
         bar.progress = 0
 
         lifecycleScope.launch(Dispatchers.IO) {
@@ -1020,8 +1281,7 @@ class MainActivity : AppCompatActivity() {
                     try {
                         setStatus("Douyin - cách 1: đọc trang chia sẻ...")
                         val v = resolveDouyin(url)
-                        val safeTitle = v.title.replace(Regex("[^\\p{L}\\p{N} _\\-()]"), "").trim().take(70).ifEmpty { "douyin" }
-                        downloadDirect(v.playUrl, File(dir, "$safeTitle [${v.id}].mp4"), onProgress = progress)
+                        downloadDirect(v.playUrl, File(dir, "${v.title} [${v.id}].mp4"), onProgress = progress)
                         done = true
                     } catch (e: Exception) {
                         if (cancelled) throw e
@@ -1033,6 +1293,7 @@ class MainActivity : AppCompatActivity() {
                     if (!done) {
                         try {
                             val id = douyinId(url)
+                            lastDouyinId = id
                             val web = fetchViaWebView(id)
                             setStatus("Đang chọn bản chất lượng cao nhất...")
                             val (best, size) = pickBest(buildCandidates(web))
@@ -1064,10 +1325,8 @@ class MainActivity : AppCompatActivity() {
                             val cookies = File(filesDir, "cookies.txt")
                             if (cookies.exists()) addOption("--cookies", cookies.absolutePath)
                             addOption("--user-agent", desktopUa)
-                            addOption("--referer", "https://www.douyin.com/")
-                            addOption("--extractor-args", "douyin:verify_fp=0")
                         }
-                        if (wantAudio) {
+                        if (audioOnly.isChecked) {
                             addOption("-x")
                             addOption("--audio-format", "mp3")
                         } else {
@@ -1089,13 +1348,22 @@ class MainActivity : AppCompatActivity() {
                 val exts = setOf("mp4", "mkv", "webm", "mov", "mp3", "m4a", "opus")
                 val files = dir.listFiles()?.filter { f -> f.isFile && f.extension.lowercase() in exts } ?: emptyList()
                 var saved = 0
+                var last: FileItem? = null
                 for (f in files) {
-                    if (saveToGallery(f)) { saved++; f.delete() }
+                    val item = saveToGallery(f)
+                    if (item != null) { saved++; last = item; f.delete() }
                 }
-                setStatus(
-                    if (saved > 0) "Xong! Đã lưu $saved file vào Thư viện (Movies/VideoDL)"
-                    else "Tải xong nhưng không lưu được vào Thư viện"
-                )
+                if (saved > 0) {
+                    val lastItem = last
+                    withContext(Dispatchers.Main) {
+                        lastSaved = lastItem
+                        resultRow.visibility = View.VISIBLE
+                    }
+                    setStatus("Xong! Đã lưu $saved file vào Thư viện (Movies/VideoDL)")
+                    refreshFiles()
+                } else {
+                    setStatus("Tải xong nhưng không lưu được vào Thư viện")
+                }
             } catch (e: Exception) {
                 if (cancelled) {
                     dir.deleteRecursively()
