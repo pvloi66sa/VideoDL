@@ -36,6 +36,7 @@ import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.*
+import android.content.res.Configuration
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -179,8 +180,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var filesPage: LinearLayout
     private lateinit var tabDl: Button
     private lateinit var tabFiles: Button
+    private lateinit var tabDlBar: View
+    private lateinit var tabFilesBar: View
+    private lateinit var qualityButton: Button
+    private lateinit var qualityHint: TextView
     private lateinit var filesList: LinearLayout
     private lateinit var filesSummary: TextView
+
+    /** Mức chất lượng người dùng chọn. maxRes = 0 nghĩa là tự động, -1 là nhỏ nhất. */
+    private enum class Quality(val label: String, val maxRes: Int, val hint: String) {
+        BEST("Tốt nhất (tự động)", 0, "Lấy bản nét nhất có sẵn. File nặng nhất."),
+        P1080("1080p", 1080, "Nét cao, hợp để xem trên TV hoặc máy tính."),
+        P720("720p", 720, "Cân bằng giữa độ nét và dung lượng."),
+        P480("480p", 480, "Nhẹ, hợp khi gửi qua tin nhắn hoặc mạng yếu."),
+        SMALL("Nhỏ nhất", -1, "Dung lượng thấp nhất, hình sẽ mờ.")
+    }
+
+    private var quality = Quality.BEST
 
     @Volatile private var cancelled = false
     @Volatile private var currentProcessId: String? = null
@@ -199,15 +215,24 @@ class MainActivity : AppCompatActivity() {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 " +
             "(KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
 
-    // Màu giao diện
-    private val cBg = Color.parseColor("#0E1016")
-    private val cCard = Color.parseColor("#181B25")
-    private val cStroke = Color.parseColor("#2A2F3D")
-    private val cText = Color.parseColor("#F2F4F8")
-    private val cSub = Color.parseColor("#9AA3B5")
-    private val cAccent = Color.parseColor("#FF3B6B")
-    private val cAccent2 = Color.parseColor("#6B4BFF")
-    private val cDanger = Color.parseColor("#E5484D")
+    // Màu giao diện theo Fluent (Windows 11), tự đổi theo chế độ sáng/tối của máy
+    private val darkMode: Boolean
+        get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+    private fun c(light: String, dark: String): Int =
+        Color.parseColor(if (darkMode) dark else light)
+
+    private val cBg get() = c("#F3F3F3", "#202020")        // nền cửa sổ
+    private val cCard get() = c("#FFFFFF", "#2B2B2B")      // nền thẻ
+    private val cControl get() = c("#FBFBFB", "#323232")   // nền ô nhập / nút phụ
+    private val cStroke get() = c("#E0E0E0", "#3D3D3D")    // viền mảnh
+    private val cText get() = c("#1B1B1B", "#FFFFFF")
+    private val cSub get() = c("#5D5D5D", "#C5C5C5")
+    private val cAccent get() = c("#0067C0", "#60CDFF")    // màu nhấn Windows 11
+    private val cOnAccent get() = c("#FFFFFF", "#003A5C")  // chữ nằm trên màu nhấn
+    private val cDanger get() = c("#C42B1C", "#FF99A4")
+    private val cRipple get() = if (darkMode) 0x22FFFFFF else 0x14000000
 
     private val permLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refreshFiles() }
@@ -250,7 +275,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------------------------------------------------------------- Giao diện (chung)
+    // ---------------------------------------------------------------- Giao diện (Fluent / Windows 11)
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -261,31 +286,46 @@ class MainActivity : AppCompatActivity() {
             if (stroke != null) setStroke(dp(1), stroke)
         }
 
-    private fun gradient(radiusDp: Int): GradientDrawable =
-        GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(cAccent, cAccent2)).apply {
-            cornerRadius = dp(radiusDp).toFloat()
-        }
+    /** Windows 11 dùng màu nhấn phẳng, không chuyển sắc. */
+    private fun gradient(radiusDp: Int): GradientDrawable = rounded(cAccent, radiusDp)
 
     private fun ripple(content: Drawable, radiusDp: Int): Drawable =
-        RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), content, rounded(Color.WHITE, radiusDp))
+        RippleDrawable(ColorStateList.valueOf(cRipple), content, rounded(Color.WHITE, radiusDp))
 
-    private fun styleButton(b: Button, bg: Drawable, textColor: Int, radiusDp: Int, heightDp: Int, textSp: Float = 16f) {
+    private fun styleButton(b: Button, bg: Drawable, textColor: Int, radiusDp: Int, heightDp: Int, textSp: Float = 14f) {
         b.isAllCaps = false
         b.setTextColor(textColor)
         b.textSize = textSp
-        b.typeface = Typeface.DEFAULT_BOLD
+        b.typeface = Typeface.DEFAULT
         b.stateListAnimator = null
         b.background = ripple(bg, radiusDp)
         b.minHeight = dp(heightDp)
         b.minimumHeight = dp(heightDp)
+        b.setPadding(dp(12), 0, dp(12), 0)
     }
+
+    /** Nút phụ kiểu Fluent: nền rất nhạt + viền mảnh. */
+    private fun subtleButton(text: String, heightDp: Int = 36, textSp: Float = 14f, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            setOnClickListener { onClick() }
+            styleButton(this, rounded(cControl, 4, cStroke), cText, 4, heightDp, textSp)
+        }
+
+    /** Nút chính kiểu Fluent: nền màu nhấn. */
+    private fun accentButton(text: String, heightDp: Int = 40, textSp: Float = 14f, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            setOnClickListener { onClick() }
+            styleButton(this, rounded(cAccent, 4), cOnAccent, 4, heightDp, textSp)
+        }
 
     private fun smallButton(text: String, color: Int, onClick: () -> Unit): Button =
         Button(this).apply {
             this.text = text
             setOnClickListener { onClick() }
-            styleButton(this, rounded(Color.TRANSPARENT, 10, cStroke), color, 10, 36, 13f)
-            setPadding(dp(6), 0, dp(6), 0)
+            styleButton(this, rounded(cControl, 4, cStroke), color, 4, 32, 13f)
+            setPadding(dp(8), 0, dp(8), 0)
         }
 
     private fun lp(top: Int = 0): LinearLayout.LayoutParams =
@@ -295,17 +335,24 @@ class MainActivity : AppCompatActivity() {
     private fun weightLp(endMarginDp: Int = 0): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(endMarginDp) }
 
+    /** Nhãn nhỏ phía trên một nhóm điều khiển. */
     private fun label(text: String): TextView = TextView(this).apply {
         this.text = text
         setTextColor(cSub)
         textSize = 12f
-        typeface = Typeface.DEFAULT_BOLD
-        letterSpacing = 0.08f
+        typeface = Typeface.DEFAULT
+    }
+
+    /** Thẻ nền kiểu Fluent (card): bo 8dp, viền mảnh. */
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(cCard, 8, cStroke)
+        setPadding(dp(16), dp(14), dp(16), dp(14))
     }
 
     private fun setDownloadEnabled(on: Boolean) {
         button.isEnabled = on
-        button.alpha = if (on) 1f else 0.45f
+        button.alpha = if (on) 1f else 0.5f
     }
 
     private fun buildUi() {
@@ -315,27 +362,27 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(28))
+            setPadding(dp(16), dp(16), dp(16), dp(24))
         }
 
-        // Tiêu đề + logo
-        val logoBox = FrameLayout(this).apply {
-            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(cAccent, cAccent2))
-                .apply { cornerRadius = dp(16).toFloat() }
+        // Thanh tiêu đề
+        val logoBox = FrameLayout(this).apply { background = rounded(cAccent, 8) }
+        val logoImg = ImageView(this).apply {
+            setImageResource(R.drawable.ic_launcher_foreground)
+            imageTintList = ColorStateList.valueOf(cOnAccent)
         }
-        val logoImg = ImageView(this).apply { setImageResource(R.drawable.ic_launcher_foreground) }
-        logoBox.addView(logoImg, FrameLayout.LayoutParams(dp(88), dp(88), Gravity.CENTER))
+        logoBox.addView(logoImg, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.CENTER))
 
         val title = TextView(this).apply {
             text = "Video Downloader"
             setTextColor(cText)
-            textSize = 22f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 20f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
         val subtitle = TextView(this).apply {
-            text = "TikTok · Douyin · YouTube — không watermark"
+            text = "TikTok · Douyin · YouTube"
             setTextColor(cSub)
-            textSize = 13f
+            textSize = 12f
         }
         val titleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleBox.addView(title)
@@ -345,17 +392,22 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(logoBox, LinearLayout.LayoutParams(dp(56), dp(56)))
-        header.addView(titleBox, LinearLayout.LayoutParams(0, wrap, 1f).apply { marginStart = dp(14) })
+        header.addView(logoBox, LinearLayout.LayoutParams(dp(40), dp(40)))
+        header.addView(titleBox, LinearLayout.LayoutParams(0, wrap, 1f).apply { marginStart = dp(12) })
         root.addView(header, lp())
 
-        // Thanh tab
+        // Tab kiểu pivot: chữ + gạch nhấn bo tròn bên dưới mục đang chọn
         tabDl = Button(this).apply { text = "Tải xuống"; setOnClickListener { showTab(0) } }
         tabFiles = Button(this).apply { text = "Đã tải"; setOnClickListener { showTab(1) } }
+        tabDlBar = View(this)
+        tabFilesBar = View(this)
         val tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        tabBar.addView(tabDl, weightLp(8))
-        tabBar.addView(tabFiles, weightLp())
-        root.addView(tabBar, lp(20))
+        tabBar.addView(tabItem(tabDl, tabDlBar), weightLp(4))
+        tabBar.addView(tabItem(tabFiles, tabFilesBar), weightLp())
+        root.addView(tabBar, lp(16))
+
+        val divider = View(this).apply { setBackgroundColor(cStroke) }
+        root.addView(divider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
 
         downloadPage = buildDownloadPage()
         filesPage = buildFilesPage()
@@ -370,133 +422,151 @@ class MainActivity : AppCompatActivity() {
         showTab(0)
     }
 
+    private fun tabItem(b: Button, indicator: View): LinearLayout {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        styleButton(b, rounded(Color.TRANSPARENT, 4), cText, 4, 40, 14f)
+        box.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        box.addView(
+            indicator,
+            LinearLayout.LayoutParams(dp(28), dp(3)).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        )
+        return box
+    }
+
     private fun showTab(index: Int) {
         val sel = index == 0
         downloadPage.visibility = if (sel) View.VISIBLE else View.GONE
         filesPage.visibility = if (sel) View.GONE else View.VISIBLE
-        styleTab(tabDl, sel)
-        styleTab(tabFiles, !sel)
+        styleTab(tabDl, tabDlBar, sel)
+        styleTab(tabFiles, tabFilesBar, !sel)
         if (!sel) {
             ensureMediaPermission()
             refreshFiles()
         }
     }
 
-    private fun styleTab(b: Button, selected: Boolean) {
-        if (selected) styleButton(b, gradient(12), Color.WHITE, 12, 44, 14f)
-        else styleButton(b, rounded(Color.TRANSPARENT, 12, cStroke), cSub, 12, 44, 14f)
+    private fun styleTab(b: Button, indicator: View, selected: Boolean) {
+        b.setTextColor(if (selected) cText else cSub)
+        b.typeface = if (selected) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
+        indicator.background = rounded(if (selected) cAccent else Color.TRANSPARENT, 2)
     }
 
     // ---------------------------------------------------------------- Trang "Tải xuống"
 
     private fun buildDownloadPage(): LinearLayout {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
 
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cCard, 18, cStroke)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-        }
+        // Thẻ nhập link
+        val linkCard = card()
         input = EditText(this).apply {
             hint = "Dán link TikTok / Douyin / YouTube"
-            setHintTextColor(Color.parseColor("#5C6577"))
+            setHintTextColor(cSub)
             setTextColor(cText)
-            textSize = 15f
-            background = null
+            textSize = 14f
+            background = rounded(cControl, 4, cStroke)
             minLines = 3
             gravity = Gravity.TOP
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
-        val pasteButton = Button(this).apply {
-            text = "Dán"
-            setOnClickListener { pasteFromClipboard() }
-        }
-        styleButton(pasteButton, rounded(Color.TRANSPARENT, 12, cStroke), cText, 12, 44, 15f)
-        val clearButton = Button(this).apply {
-            text = "Xóa"
-            setOnClickListener { input.setText("") }
-        }
-        styleButton(clearButton, rounded(Color.TRANSPARENT, 12, cStroke), cText, 12, 44, 15f)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(pasteButton, weightLp(8))
-        row.addView(clearButton, weightLp())
-        card.addView(label("LINK VIDEO"))
-        card.addView(input, lp(4))
-        card.addView(row, lp(4))
-        page.addView(card, lp())
+        row.addView(subtleButton("Dán") { pasteFromClipboard() }, weightLp(8))
+        row.addView(subtleButton("Xóa") { input.setText("") }, weightLp())
+        linkCard.addView(label("Link video"))
+        linkCard.addView(input, lp(8))
+        linkCard.addView(row, lp(8))
+        page.addView(linkCard, lp())
 
+        // Thẻ tùy chọn: chất lượng + MP3
+        val optCard = card()
+        qualityButton = Button(this).apply { setOnClickListener { showQualityMenu() } }
+        styleButton(qualityButton, rounded(cControl, 4, cStroke), cText, 4, 40, 14f)
+        qualityButton.gravity = Gravity.CENTER_VERTICAL or Gravity.START
         audioOnly = CheckBox(this).apply {
             text = "Chỉ tải âm thanh (MP3)"
             setTextColor(cText)
+            textSize = 14f
             buttonTintList = ColorStateList.valueOf(cAccent)
+            setOnCheckedChangeListener { _, _ -> updateQualityUi() }
         }
-        page.addView(audioOnly, lp(10))
+        optCard.addView(label("Chất lượng"))
+        optCard.addView(qualityButton, lp(8))
+        qualityHint = TextView(this).apply {
+            setTextColor(cSub)
+            textSize = 12f
+        }
+        optCard.addView(qualityHint, lp(6))
+        optCard.addView(audioOnly, lp(6))
+        page.addView(optCard, lp(12))
 
-        button = Button(this).apply {
-            text = "Tải xuống"
-            setOnClickListener { startDownload() }
-        }
-        styleButton(button, gradient(16), Color.WHITE, 16, 56, 17f)
+        button = accentButton("Tải xuống", 44, 15f) { startDownload() }
         setDownloadEnabled(false)
-        page.addView(button, lp(10))
+        page.addView(button, lp(16))
 
         stopButton = Button(this).apply {
             text = "Dừng tải"
             visibility = View.GONE
             setOnClickListener { stopDownload() }
         }
-        styleButton(stopButton, rounded(cDanger, 16), Color.WHITE, 16, 52, 16f)
-        page.addView(stopButton, lp(10))
+        styleButton(stopButton, rounded(cControl, 4, cStroke), cDanger, 4, 40, 14f)
+        page.addView(stopButton, lp(8))
 
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progressTintList = ColorStateList.valueOf(cAccent)
             progressBackgroundTintList = ColorStateList.valueOf(cStroke)
         }
-        page.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(18) })
+        page.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)).apply { topMargin = dp(16) })
 
-        val statusCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cCard, 16, cStroke)
-            setPadding(dp(16), dp(12), dp(16), dp(14))
-        }
+        val statusCard = card()
         status = TextView(this).apply {
             text = "Đang khởi tạo..."
             setTextColor(cText)
-            textSize = 14f
+            textSize = 13f
             setTextIsSelectable(true)
         }
-        statusCard.addView(label("TRẠNG THÁI"))
+        statusCard.addView(label("Trạng thái"))
         statusCard.addView(status, lp(6))
-        page.addView(statusCard, lp(14))
+        page.addView(statusCard, lp(12))
 
-        // Hàng nút hiện sau khi tải xong: phát video / mở thư mục
+        // Hiện sau khi tải xong
         resultRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
         }
-        val playBtn = Button(this).apply {
-            text = "Phát video"
-            setOnClickListener { lastSaved?.let { playItem(it) } }
-        }
-        styleButton(playBtn, gradient(14), Color.WHITE, 14, 48, 15f)
-        val folderBtn = Button(this).apply {
-            text = "Mở thư mục"
-            setOnClickListener { openFolder(lastSaved?.audio ?: false) }
-        }
-        styleButton(folderBtn, rounded(Color.TRANSPARENT, 14, cStroke), cText, 14, 48, 15f)
-        resultRow.addView(playBtn, weightLp(8))
-        resultRow.addView(folderBtn, weightLp())
+        resultRow.addView(accentButton("Phát video") { lastSaved?.let { playItem(it) } }, weightLp(8))
+        resultRow.addView(subtleButton("Mở thư mục", 40) { openFolder(lastSaved?.audio ?: false) }, weightLp())
         page.addView(resultRow, lp(12))
 
-        cookieButton = Button(this).apply {
-            text = "Xác minh / đăng nhập Douyin (làm 1 lần nếu Douyin báo lỗi)"
-            setOnClickListener { openCookieDialog() }
-        }
-        styleButton(cookieButton, rounded(Color.TRANSPARENT, 14, cStroke), cSub, 14, 48, 13f)
-        page.addView(cookieButton, lp(18))
+        cookieButton = subtleButton("Xác minh / đăng nhập Douyin", 40, 13f) { openCookieDialog() }
+        cookieButton.setTextColor(cSub)
+        page.addView(cookieButton, lp(16))
+        updateQualityUi()
         return page
+    }
+
+    // ---------------------------------------------------------------- Chọn chất lượng
+
+    private fun showQualityMenu() {
+        if (audioOnly.isChecked) {
+            Toast.makeText(this, "Đang ở chế độ MP3, bỏ tick để chọn chất lượng video", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val menu = PopupMenu(this, qualityButton)
+        Quality.values().forEachIndexed { i, q -> menu.menu.add(0, i, i, q.label) }
+        menu.setOnMenuItemClickListener { item ->
+            quality = Quality.values()[item.itemId]
+            updateQualityUi()
+            true
+        }
+        menu.show()
+    }
+
+    private fun updateQualityUi() {
+        val mp3 = audioOnly.isChecked
+        qualityButton.isEnabled = !mp3
+        qualityButton.alpha = if (mp3) 0.5f else 1f
+        qualityButton.text = if (mp3) "Âm thanh MP3" else quality.label + "   ⌄"
+        qualityHint.text = if (mp3) "Chỉ lấy phần âm thanh, bỏ hình." else quality.hint
     }
 
     private fun pasteFromClipboard() {
@@ -528,27 +598,19 @@ class MainActivity : AppCompatActivity() {
         filesSummary = TextView(this).apply {
             text = ""
             setTextColor(cText)
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 14f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
         top.addView(filesSummary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        top.addView(smallButton("Làm mới", cText) { refreshFiles() },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        top.addView(
+            smallButton("Làm mới", cText) { refreshFiles() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
         page.addView(top, lp())
 
         val folders = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val vBtn = Button(this).apply {
-            text = "Mở thư mục Video"
-            setOnClickListener { openFolder(false) }
-        }
-        styleButton(vBtn, gradient(12), Color.WHITE, 12, 44, 14f)
-        val aBtn = Button(this).apply {
-            text = "Mở thư mục Nhạc"
-            setOnClickListener { openFolder(true) }
-        }
-        styleButton(aBtn, rounded(Color.TRANSPARENT, 12, cStroke), cText, 12, 44, 14f)
-        folders.addView(vBtn, weightLp(8))
-        folders.addView(aBtn, weightLp())
+        folders.addView(subtleButton("Thư mục Video", 40) { openFolder(false) }, weightLp(8))
+        folders.addView(subtleButton("Thư mục Nhạc", 40) { openFolder(true) }, weightLp())
         page.addView(folders, lp(12))
 
         filesList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -609,32 +671,32 @@ class MainActivity : AppCompatActivity() {
             if (items.isEmpty()) "Chưa có file nào"
             else "${items.size} file · ${Formatter.formatFileSize(this, total)}"
         if (items.isEmpty()) {
-            val empty = TextView(this).apply {
+            val empty = card()
+            empty.addView(TextView(this).apply {
                 text = "Video bạn tải sẽ xuất hiện ở đây.\n\nNếu vừa cài lại app mà không thấy file cũ, " +
                     "hãy bấm \"Làm mới\" và cấp quyền truy cập ảnh/video khi được hỏi."
                 setTextColor(cSub)
-                textSize = 14f
-                setPadding(dp(4), dp(12), dp(4), dp(12))
-            }
+                textSize = 13f
+            })
             filesList.addView(empty, lp())
             return
         }
-        for (item in items) filesList.addView(fileRow(item), lp(10))
+        for (item in items) filesList.addView(fileRow(item), lp(8))
     }
 
     private fun fileRow(item: FileItem): View {
-        val card = LinearLayout(this).apply {
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = rounded(cCard, 16, cStroke)
+            background = rounded(cCard, 8, cStroke)
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }
         val thumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = rounded(cStroke, 12)
+            background = rounded(cControl, 4)
             clipToOutline = true
             outlineProvider = ViewOutlineProvider.BACKGROUND
         }
-        card.addView(thumb, LinearLayout.LayoutParams(dp(76), dp(76)))
+        row.addView(thumb, LinearLayout.LayoutParams(dp(72), dp(72)))
 
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val name = TextView(this).apply {
@@ -658,7 +720,7 @@ class MainActivity : AppCompatActivity() {
         col.addView(name)
         col.addView(info, lp(2))
         col.addView(actions, lp(8))
-        card.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
+        row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -666,7 +728,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) { thumb.setImageBitmap(bmp) }
             } catch (_: Exception) {}
         }
-        return card
+        return row
     }
 
     private fun playItem(item: FileItem) {
@@ -799,7 +861,7 @@ class MainActivity : AppCompatActivity() {
                 if (n > 0) dialog.dismiss()
             }
         }
-        styleButton(done, gradient(0), Color.WHITE, 0, 54, 16f)
+        styleButton(done, rounded(cAccent, 0), cOnAccent, 0, 50, 15f)
         layout.addView(info)
         layout.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         layout.addView(done, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -902,8 +964,9 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- Douyin: cách 2 (trình duyệt ngầm, xác thực đúng video)
 
-    private class Cand(val url: String, val ua: String)
-    private class WebResult(val urls: List<String>, val videoIds: Set<String>, val title: String?)
+    /** res = cạnh dài của khung hình (0 = không rõ). */
+    private class Cand(val url: String, val ua: String, val res: Int = 0)
+    private class WebResult(val cands: List<Cand>, val videoIds: Set<String>, val title: String?)
 
     private fun jsString(raw: String?): String = try {
         (JSONTokener(raw ?: "\"\"").nextValue() as? String) ?: ""
@@ -932,8 +995,11 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    /** Thu thập mọi link phát (gồm các mức chất lượng) trong object "video". */
-    private fun collectPlayUrls(node: Any?, out: MutableList<String>) {
+    /**
+     * Thu thập mọi link phát trong object "video", kèm độ phân giải khi Douyin có ghi.
+     * Mỗi mức chất lượng là một object play_addr riêng, có width/height của chính nó.
+     */
+    private fun collectPlayUrls(node: Any?, out: MutableList<Cand>) {
         when (node) {
             is JSONObject -> {
                 for (k in node.keys()) {
@@ -941,13 +1007,14 @@ class MainActivity : AppCompatActivity() {
                     if (k == "playAddr" && v is JSONArray) {
                         for (i in 0 until v.length()) {
                             val src = v.optJSONObject(i)?.optString("src") ?: ""
-                            if (src.isNotEmpty()) out.add(src)
+                            if (src.isNotEmpty()) out.add(Cand(src, desktopUa))
                         }
                     } else if (k == "play_addr" && v is JSONObject) {
+                        val res = maxOf(v.optInt("width"), v.optInt("height"))
                         val a = v.optJSONArray("url_list")
-                        if (a != null) for (i in 0 until a.length()) out.add(a.optString(i))
+                        if (a != null) for (i in 0 until a.length()) out.add(Cand(a.optString(i), desktopUa, res))
                     } else if (k == "playApi" && v is String && v.isNotEmpty()) {
-                        out.add(v)
+                        out.add(Cand(v, desktopUa))
                     }
                     collectPlayUrls(v, out)
                 }
@@ -967,11 +1034,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun absorbDetail(d: JSONObject, urls: MutableList<String>, ids: MutableSet<String>): String? {
+    private fun absorbDetail(d: JSONObject, out: MutableList<Cand>, ids: MutableSet<String>): String? {
         val video = d.optJSONObject("video") ?: return null
-        val tmp = mutableListOf<String>()
+        val tmp = mutableListOf<Cand>()
         collectPlayUrls(video, tmp)
-        tmp.map { normUrl(it) }.filter { looksLikeVideoUrl(it) }.forEach { urls.add(it) }
+        for (c in tmp) {
+            val u = normUrl(c.url)
+            if (looksLikeVideoUrl(u)) out.add(Cand(u, c.ua, c.res))
+        }
         collectUris(video, ids)
         return d.optString("desc")
     }
@@ -1021,7 +1091,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun runWebStage(id: String, visible: Boolean, timeoutSec: Long): WebResult? {
         val latch = CountDownLatch(1)
-        val urls = mutableListOf<String>()
+        val urls = mutableListOf<Cand>()
         val videoIds = linkedSetOf<String>()
         var title: String? = null
         var rdDone = false
@@ -1071,12 +1141,12 @@ class MainActivity : AppCompatActivity() {
                     text = "Tải lại trang"
                     setOnClickListener { web.reload() }
                 }
-                styleButton(reloadBtn, rounded(Color.TRANSPARENT, 0, cStroke), cText, 0, 50, 14f)
+                styleButton(reloadBtn, rounded(cControl, 0, cStroke), cText, 0, 50, 14f)
                 val cancelBtn = Button(this).apply {
                     text = "Hủy"
                     setOnClickListener { dialog.dismiss() }
                 }
-                styleButton(cancelBtn, rounded(cDanger, 0), Color.WHITE, 0, 50, 14f)
+                styleButton(cancelBtn, rounded(cControl, 0, cStroke), cDanger, 0, 50, 14f)
                 val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                 btnRow.addView(reloadBtn, weightLp())
                 btnRow.addView(cancelBtn, weightLp())
@@ -1151,22 +1221,22 @@ class MainActivity : AppCompatActivity() {
         }
         if (cancelled) throw IOException("cancelled")
 
-        val all = urls.distinct()
+        val all = urls.distinctBy { it.url }
         if (all.isEmpty()) return null
-        all.forEach { u -> Regex("video_id=([0-9A-Za-z]{10,})").find(u)?.let { videoIds.add(it.groupValues[1]) } }
+        all.forEach { c -> Regex("video_id=([0-9A-Za-z]{10,})").find(c.url)?.let { videoIds.add(it.groupValues[1]) } }
         return WebResult(all, videoIds, title)
     }
 
     private fun buildCandidates(w: WebResult): List<Cand> {
         val list = mutableListOf<Cand>()
-        w.urls.take(6).forEach { list.add(Cand(it, desktopUa)) }
+        list.addAll(w.cands)
+        // Link dự phòng theo từng mức, dùng khi dữ liệu trang không có đủ bản
         for (vid in w.videoIds.take(2)) {
-            for (r in listOf("1080p", "720p")) {
-                list.add(Cand("https://aweme.snssdk.com/aweme/v1/play/?video_id=$vid&ratio=$r&line=0", mobileUa))
+            for (r in listOf(1080, 720, 480)) {
+                list.add(Cand("https://aweme.snssdk.com/aweme/v1/play/?video_id=$vid&ratio=${r}p&line=0", mobileUa, r))
             }
         }
-        w.urls.drop(6).forEach { list.add(Cand(it, desktopUa)) }
-        return list.distinctBy { it.url }.take(10)
+        return list.distinctBy { it.url }.take(14)
     }
 
     private fun probeSize(c: Cand, cookie: String?): Long = try {
@@ -1179,16 +1249,34 @@ class MainActivity : AppCompatActivity() {
         -1L
     }
 
-    /** Hỏi dung lượng từng bản và chọn bản lớn nhất (thường là chất lượng cao nhất). */
-    private fun pickBest(cands: List<Cand>, cookie: String?): Pair<Cand, Long>? {
-        var best: Cand? = null
-        var bestSize = -1L
+    /**
+     * Hỏi dung lượng từng bản rồi chọn theo mức chất lượng người dùng đặt.
+     * Ưu tiên độ phân giải Douyin ghi kèm; nếu không có thì xếp theo dung lượng.
+     */
+    private fun pickForQuality(cands: List<Cand>, cookie: String?, q: Quality): Pair<Cand, Long>? {
+        val ok = mutableListOf<Pair<Cand, Long>>()
         for (c in cands) {
             val size = probeSize(c, cookie)
-            if (size > bestSize) { best = c; bestSize = size }
+            if (size > 50_000) ok.add(Pair(c, size))
         }
-        val b = best ?: return null
-        return if (bestSize > 50_000) Pair(b, bestSize) else null
+        if (ok.isEmpty()) return null
+        if (q == Quality.BEST) return ok.maxByOrNull { it.second }
+        if (q == Quality.SMALL) return ok.minByOrNull { it.second }
+
+        val known = ok.filter { it.first.res > 0 }
+        if (known.isNotEmpty()) {
+            // bản nét nhất nhưng không vượt mức đã chọn; nếu mọi bản đều vượt thì lấy bản thấp nhất
+            return known.filter { it.first.res <= q.maxRes }.maxByOrNull { it.first.res }
+                ?: known.minByOrNull { it.first.res }
+        }
+        // Không biết độ phân giải: xếp theo dung lượng giảm dần rồi lấy theo thứ hạng
+        val sorted = ok.sortedByDescending { it.second }
+        val idx = when (q) {
+            Quality.P1080 -> 0
+            Quality.P720 -> sorted.size / 2
+            else -> sorted.size - 1
+        }
+        return sorted[idx.coerceIn(0, sorted.size - 1)]
     }
 
     private fun downloadDirect(
@@ -1269,23 +1357,29 @@ class MainActivity : AppCompatActivity() {
         val json = JSONObject(html.substring(start, end).trim().removeSuffix(";"))
 
         val item = findItem(json) ?: throw IOException("không có dữ liệu video (" + diagnose(json) + ")")
-        val urls = mutableListOf<String>()
+        val cands = mutableListOf<Cand>()
         val ids = linkedSetOf<String>()
-        val title = absorbDetail(item, urls, ids)
-        if (urls.isEmpty()) throw IOException("không có link phát trong dữ liệu")
+        val title = absorbDetail(item, cands, ids)
+        if (cands.isEmpty()) throw IOException("không có link phát trong dữ liệu")
         // playwm = bản có watermark, play = bản gốc
-        return WebResult(urls.map { it.replace("playwm", "play") }.distinct(), ids, title)
+        return WebResult(
+            cands.map { Cand(it.url.replace("playwm", "play"), it.ua, it.res) }.distinctBy { it.url },
+            ids, title
+        )
     }
 
-    /** Chọn bản nặng nhất rồi tải về. */
+    /** Chọn bản hợp với mức chất lượng đã đặt rồi tải về. */
     private fun downloadBest(web: WebResult, id: String, dir: File, cookie: String?, onProgress: (Int) -> Unit) {
-        setStatus("Đang chọn bản chất lượng cao nhất...")
-        val best = pickBest(buildCandidates(web), cookie)
-            ?: throw IOException("không tải được bản nào trong ${web.urls.size} link")
+        val q = quality
+        setStatus("Đang tìm bản ${q.label}...")
+        val best = pickForQuality(buildCandidates(web), cookie, q)
+            ?: throw IOException("không tải được bản nào trong ${web.cands.size} link")
         val title = (web.title ?: "")
             .replace(Regex("[^\\p{L}\\p{N} _\\-()]"), "")
             .trim().take(50).ifEmpty { "douyin" }
-        setStatus("Đang tải bản ${best.second / 1024 / 1024} MB...")
+        val res = best.first.res
+        val resText = if (res > 0) "${res}p · " else ""
+        setStatus("Đang tải ($resText${best.second / 1024 / 1024} MB)...")
         downloadDirect(
             best.first.url, File(dir, "$title [$id].mp4"),
             referer = "https://www.douyin.com/", ua = best.first.ua, cookie = cookie, onProgress = onProgress
@@ -1410,7 +1504,12 @@ class MainActivity : AppCompatActivity() {
                             addOption("-x")
                             addOption("--audio-format", "mp3")
                         } else {
-                            addOption("-f", "bv*+ba/b")
+                            val h = quality.maxRes
+                            addOption("-f", when {
+                                h > 0 -> "bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b"
+                                h < 0 -> "wv*+wa/w"
+                                else -> "bv*+ba/b"
+                            })
                             addOption("--merge-output-format", "mp4")
                         }
                     }
