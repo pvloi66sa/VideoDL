@@ -26,17 +26,37 @@ class App : Application() {
  * Việc tải thật do Engine làm.
  */
 class DownloadService : Service() {
+    companion object {
+        @Volatile var instance: DownloadService? = null
+            private set
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val (title, text) = Engine.ongoingText()
         val n = Notifier.buildOngoing(this, title, text, -1)
         try {
+            // Luôn gọi startForeground trước, kể cả khi sắp dừng, để Android không báo lỗi
             startForeground(Notifier.ID_ONGOING, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } catch (_: Exception) {
             stopSelf()
+            return START_NOT_STICKY
         }
+        instance = this
+        if (Engine.active == 0) finish()
         return START_NOT_STICKY
+    }
+
+    /** Gọi trên luồng chính. */
+    fun finish() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
     }
 }
 

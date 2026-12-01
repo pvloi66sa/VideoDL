@@ -212,8 +212,14 @@ object Engine {
     private fun stopService() {
         if (!serviceOn) return
         serviceOn = false
-        try { app.stopService(Intent(app, DownloadService::class.java)) } catch (_: Exception) {}
-        Notifier.cancelOngoing(app)
+        // Không gọi stopService trực tiếp: nếu dịch vụ chưa kịp chạy startForeground, Android sẽ làm app lỗi.
+        // Dịch vụ tự dừng khi thấy hàng đợi trống.
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if (!serviceOn) {
+                DownloadService.instance?.finish()
+                Notifier.cancelOngoing(app)
+            }
+        }
     }
 
     fun ongoingText(): Pair<String, String> {
@@ -233,7 +239,7 @@ object Engine {
 
     // ---------------------------------------------------------------- Xử lý một link
 
-    private class Step(val name: String, val run: suspend (Task, File) -> Unit)
+    private class Step(val name: String, val exec: suspend (Task, File) -> Unit)
 
     /** Thứ tự các cách thử cho từng trang. */
     private fun plan(t: Task): List<Step> {
@@ -274,7 +280,7 @@ object Engine {
                 t.check()
                 t.progress = -1
                 try {
-                    s.run(t, dir)
+                    s.exec(t, dir)
                     t.check()
                     if (mediaFiles(dir).isNotEmpty()) {
                         ok = true
