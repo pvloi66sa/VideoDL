@@ -1,0 +1,209 @@
+package com.example.vidl
+
+import android.app.Dialog
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * Đọc thẻ <video>, thẻ og:video; tự bấm phát (tắt tiếng) để trang tải luồng video.
+ * Link blob: bị bỏ qua vì luồng thật đã được bắt ở tầng mạng.
+ */
+private const val JS_SNIFF = """
+(function(){
+  var out=[];
+  try{
+    var vs=document.querySelectorAll('video');
+    for(var i=0;i<vs.length;i++){
+      var v=vs[i]; var s=v.currentSrc||v.src;
+      if(s&&s.indexOf('blob:')!==0) out.push(s);
+      var ss=v.querySelectorAll('source');
+      for(var j=0;j<ss.length;j++){ if(ss[j].src) out.push(ss[j].src); }
+      try{ if(v.paused && !v.__vdTried){ v.__vdTried=1; v.muted=true; var p=v.play(); if(p&&p.catch)p.catch(function(){}); } }catch(e){}
+    }
+    var ms=document.querySelectorAll('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"],meta[name="twitter:player:stream"]');
+    for(var k=0;k<ms.length;k++){ var c=ms[k].getAttribute('content'); if(c) out.push(c); }
+  }catch(e){}
+  var t='';
+  try{
+    var og=document.querySelector('meta[property="og:title"]');
+    t=(og&&og.getAttribute('content'))||document.title||'';
+  }catch(e){}
+  return JSON.stringify({t:t, u:out, n:document.querySelectorAll('video').length});
+})()
+"""
+
+/**
+ * Dò video cho mọi trang: mở trang trong trình duyệt nhúng (dùng phiên đăng nhập của bạn),
+ * bắt mọi yêu cầu tải video/luồng m3u8 mà trang gửi đi, rồi tải bản lớn nhất bằng yt-dlp.
+ * Đây là cách dự phòng cho những trang yt-dlp không hỗ trợ hoặc chặn tải.
+ */
+object Sniffer {
+    private val cfg get() = ConfigRepo.cfg
+
+    private class Found(val url: String, val referer: String?, val fromDom: Boolean)
+    private class Result(val found: List<Found>, val title: String?, val ua: String, val pageUrl: String)
+
+    private fun isManifest(u: String) = Regex("\\.(m3u8|mpd)(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(u)
+
+    suspend fun run(t: Task, dir: File) {
+        t.message = "Dò video bằng trình duyệt (chạy ngầm)..."
+        Engine.changed()
+        var r = stage(t, false, cfg.sniffHiddenSec.toLong())
+        t.check()
+        if (r.found.isEmpty()) {
+            t.message = "Mở trang để bạn xem: bấm phát video hoặc đăng nhập nếu trang yêu cầu..."
+            Engine.changed()
+            r = stage(t, true, cfg.sniffVisibleSec.toLong())
+            t.check()
+        }
+        if (r.found.isEmpty()) throw IOException("không thấy video nào trên trang")
+
+        val pick = choose(t, r) ?: throw IOException("thấy ${r.found.size} link nhưng không link nào là video tải được")
+        r.title?.takeIf { it.isNotBlank() }?.let { if (t.title.isNullOrBlank()) t.title = it }
+        val name = Engine.safeName(r.title ?: "").ifEmpty { t.site.name } + " [" + Integer.toHexString(pick.url.hashCode()) + "]"
+        t.message = "Đã tìm thấy video, đang tải..."
+        Engine.changed()
+        Engine.runYtdlp(
+            t, dir, pick.url,
+            referer = pick.referer ?: r.pageUrl,
+            ua = r.ua,
+            cookieHeader = CookieJar.header(pick.url),
+            title = name
+        )
+    }
+
+    /** Ưu tiên luồng m3u8/mpd (chọn được chất lượng); không có thì lấy file video lớn nhất. */
+    private fun choose(t: Task, r: Result): Found? {
+        val manifests = r.found.filter { isManifest(it.url) }
+        if (manifests.isNotEmpty()) {
+            return manifests.firstOrNull { it.url.contains("master", true) } ?: manifests.first()
+        }
+        var best: Found? = null
+        var bestSize = -2L
+        val files = r.found.take(12)
+        files.forEachIndexed { i, f ->
+            t.message = "Kiểm tra link ${i + 1}/${files.size}..."
+            Engine.changed()
+            val p = Http.probe(f.url, f.referer ?: r.pageUrl, r.ua, CookieJar.header(f.url), t) ?: return@forEachIndexed
+            val okType = p.type.startsWith("video") || p.type.contains("octet-stream") || p.type.isEmpty() ||
+                p.type.contains("mpegurl") || p.type.contains("dash")
+            if (!okType) return@forEachIndexed
+            // Không biết dung lượng (luồng chunked) vẫn nhận, nhưng xếp sau
+            if (p.size in 0..cfg.minFileSize) return@forEachIndexed
+            if (p.size > bestSize) { bestSize = p.size; best = f }
+        }
+        return best
+    }
+
+    private fun jsString(raw: String?): String = try {
+        (JSONTokener(raw ?: "\"\"").nextValue() as? String) ?: ""
+    } catch (e: Exception) { "" }
+
+    private fun stage(t: Task, visible: Boolean, timeoutSec: Long): Result {
+        val act = Engine.host() ?: throw IOException("cần mở app để dùng trình duyệt nhúng")
+        val ua = if (t.site.desktopUa) cfg.desktopUa else cfg.mobileUa
+        val inc = try { Regex(cfg.sniffInclude, RegexOption.IGNORE_CASE) } catch (e: Exception) { Regex("\\.(mp4|m3u8)") }
+        val exc = try { Regex(cfg.sniffExclude, RegexOption.IGNORE_CASE) } catch (e: Exception) { Regex("\\.(ts|m4s)(\\?|$)") }
+        val found = LinkedHashMap<String, Found>()
+        val latch = CountDownLatch(1)
+        var title: String? = null
+        var firstAt = 0L
+        var webRef: WebView? = null
+        var dialogRef: Dialog? = null
+        val endAt = System.currentTimeMillis() + timeoutSec * 1000
+
+        fun consider(u: String, ref: String?, fromDom: Boolean) {
+            if (!(u.startsWith("http://") || u.startsWith("https://"))) return
+            if (exc.containsMatchIn(u)) return
+            if (!fromDom && !inc.containsMatchIn(u)) return
+            synchronized(found) {
+                if (!found.containsKey(u)) {
+                    found[u] = Found(u, ref, fromDom)
+                    if (firstAt == 0L) firstAt = System.currentTimeMillis()
+                }
+            }
+        }
+
+        act.runOnUiThread {
+            val web = WebUi.newWebView(act, ua, autoplay = true)
+            web.webViewClient = object : WebUi.SafeClient() {
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    if (!request.isForMainFrame) consider(request.url.toString(), request.requestHeaders["Referer"], false)
+                    return null
+                }
+            }
+            web.loadUrl(t.url)
+            webRef = web
+            var info: android.widget.TextView? = null
+            if (visible) {
+                val p = WebUi.panel(
+                    act, web,
+                    "Đang dò video trên trang. Nếu video chưa tự phát, hãy bấm phát. " +
+                        "Nếu trang yêu cầu đăng nhập, hãy đăng nhập ngay tại đây.",
+                    listOf(
+                        WebAction("Tải lại") { web.reload() },
+                        WebAction("Dùng video này", primary = true) { d -> d.dismiss() },
+                        WebAction("Hủy", danger = true) { d ->
+                            synchronized(found) { found.clear() }
+                            d.dismiss()
+                        }
+                    )
+                )
+                p.dialog.setOnDismissListener { latch.countDown() }
+                p.dialog.show()
+                dialogRef = p.dialog
+                info = p.info
+            } else {
+                WebUi.attachHidden(act, web)
+            }
+
+            val handler = Handler(Looper.getMainLooper())
+            val poll = object : Runnable {
+                override fun run() {
+                    if (t.cancelled || latch.count == 0L) { latch.countDown(); return }
+                    val now = System.currentTimeMillis()
+                    if (now > endAt) { latch.countDown(); return }
+                    web.evaluateJavascript(JS_SNIFF) { raw ->
+                        try {
+                            val o = JSONObject(jsString(raw).ifEmpty { "{}" })
+                            o.optString("t").takeIf { it.isNotBlank() }?.let { title = it }
+                            val a = o.optJSONArray("u")
+                            if (a != null) for (i in 0 until a.length()) consider(a.optString(i), web.url, true)
+                        } catch (_: Exception) {}
+                        val n = synchronized(found) { found.size }
+                        info?.text = if (n == 0) "Đang dò video trên trang. Nếu video chưa tự phát, hãy bấm phát. " +
+                            "Nếu trang yêu cầu đăng nhập, hãy đăng nhập ngay tại đây."
+                        else "Đã thấy $n link video. App sẽ tự tải sau vài giây, hoặc bấm \"Dùng video này\"."
+                        // Đợi thêm một chút sau link đầu tiên để gom đủ các bản chất lượng
+                        val wait = if (visible) 6000 else 4000
+                        if (firstAt > 0 && System.currentTimeMillis() - firstAt > wait) latch.countDown()
+                        else handler.postDelayed(this, 1000)
+                    }
+                }
+            }
+            handler.postDelayed(poll, 2500)
+        }
+
+        latch.await(timeoutSec + 15, TimeUnit.SECONDS)
+        val pageUrl = t.url
+        act.runOnUiThread {
+            CookieManager.getInstance().flush()
+            try { CookieJar.export(act) } catch (_: Exception) {}
+            try { dialogRef?.setOnDismissListener(null); dialogRef?.dismiss() } catch (_: Exception) {}
+            WebUi.dispose(webRef)
+        }
+        t.check()
+        val list = synchronized(found) { found.values.toList() }
+        return Result(list, title, ua, pageUrl)
+    }
+}
