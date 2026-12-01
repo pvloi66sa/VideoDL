@@ -104,11 +104,19 @@ object Errors {
         return when {
             has("sign in to confirm", "not a bot") ->
                 Explained("YouTube đang nghi ngờ truy cập tự động. Hãy cập nhật yt-dlp trong Cài đặt rồi thử lại sau ít phút.", false)
+            has("isn't available to everyone", "certain audiences", "age-restricted", "age restricted",
+                "confirm your age", "inappropriate for some users", "sensitive content", "18+") ->
+                Explained(
+                    "Video bị ${site.name} giới hạn người xem (độ tuổi hoặc nội dung nhạy cảm), chỉ xem được khi đã " +
+                        "đăng nhập bằng tài khoản đủ điều kiện." +
+                        (if (site.loginUrl != null) " Bấm \"Đăng nhập\", đăng nhập xong app sẽ tự thử lại." else ""),
+                    true
+                )
             has("login required", "log in", "logged-in", "requires authentication", "use --cookies",
                 "cookies", "private", "rate-limit", "rate limit", "account", "sign in", "登录") ->
                 Explained(
                     if (site.loginUrl != null) "${site.name} chỉ cho tải khi đã đăng nhập (hoặc video ở chế độ riêng tư). " +
-                        "Bấm \"Đăng nhập\", đăng nhập trong trang vừa mở, rồi bấm \"Thử lại\"."
+                        "Bấm \"Đăng nhập\", đăng nhập xong app sẽ tự thử lại."
                     else "Trang này yêu cầu đăng nhập hoặc video ở chế độ riêng tư.",
                     true
                 )

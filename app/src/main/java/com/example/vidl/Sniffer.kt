@@ -105,6 +105,18 @@ object Sniffer {
         return best
     }
 
+    private val rangeKeys = setOf("bytestart", "byteend", "range", "_nc_range")
+
+    /** Instagram/Facebook tải video thành từng đoạn (bytestart/byteend); bỏ các tham số đó để lấy cả file. */
+    private fun stripRange(u: String): String {
+        val q = u.indexOf('?')
+        if (q < 0) return u
+        val h = u.indexOf('#', q).let { if (it < 0) u.length else it }
+        val params = u.substring(q + 1, h).split('&')
+            .filter { it.isNotEmpty() && it.substringBefore('=').lowercase() !in rangeKeys }
+        return u.substring(0, q) + (if (params.isEmpty()) "" else "?" + params.joinToString("&")) + u.substring(h)
+    }
+
     private fun jsString(raw: String?): String = try {
         (JSONTokener(raw ?: "\"\"").nextValue() as? String) ?: ""
     } catch (e: Exception) { "" }
@@ -122,8 +134,9 @@ object Sniffer {
         var dialogRef: Dialog? = null
         val endAt = System.currentTimeMillis() + timeoutSec * 1000
 
-        fun consider(u: String, ref: String?, fromDom: Boolean) {
-            if (!(u.startsWith("http://") || u.startsWith("https://"))) return
+        fun consider(raw: String, ref: String?, fromDom: Boolean) {
+            if (!(raw.startsWith("http://") || raw.startsWith("https://"))) return
+            val u = stripRange(raw)
             if (exc.containsMatchIn(u)) return
             if (!fromDom && !inc.containsMatchIn(u)) return
             synchronized(found) {

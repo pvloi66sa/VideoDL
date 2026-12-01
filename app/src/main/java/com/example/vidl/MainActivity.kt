@@ -501,7 +501,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 TaskState.FAILED -> {
                     add(ui.smallButton("Chi tiết", ui.sub) { showDetail(t) })
-                    if (t.needsLogin) add(ui.smallButton("Đăng nhập") { openLogin(t.site, t.url) })
+                    if (t.needsLogin) add(ui.smallButton("Đăng nhập") { openLogin(t.site, t.url) { Engine.retry(t) } })
                     add(ui.smallButton("Thử lại", ui.accent) { Engine.retry(t) })
                     add(ui.smallButton("Ẩn", ui.sub) { Engine.remove(t) })
                 }
@@ -866,7 +866,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Mở trang đăng nhập trong trình duyệt nhúng; phiên được lưu để yt-dlp và bộ dò video dùng. */
-    private fun openLogin(site: Site, startUrl: String? = null) {
+    private fun openLogin(site: Site, startUrl: String? = null, onLoggedIn: (() -> Unit)? = null) {
         val cfg = ConfigRepo.cfg
         val web = WebUi.newWebView(this, if (site.desktopUa) cfg.desktopUa else cfg.mobileUa)
         val note = site.note?.let { "\n$it" } ?: ""
@@ -882,11 +882,12 @@ class MainActivity : AppCompatActivity() {
                         val ok = CookieJar.isLoggedIn(site)
                         withContext(Dispatchers.Main) {
                             toast(
-                                if (ok) "Đã lưu phiên ${site.name}. Bấm \"Thử lại\" để tải."
+                                if (ok) "Đã lưu phiên ${site.name}." + (if (onLoggedIn != null) " Đang tải lại..." else "")
                                 else "Đã lưu dữ liệu trang. Nếu chưa đăng nhập, video riêng tư vẫn có thể không tải được.",
                                 true
                             )
                             renderAccounts()
+                            if (ok) onLoggedIn?.invoke()
                         }
                     }
                     d.dismiss()

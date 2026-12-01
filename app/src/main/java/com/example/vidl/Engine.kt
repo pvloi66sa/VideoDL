@@ -292,8 +292,17 @@ object Engine {
                     throw e
                 } catch (e: Exception) {
                     if (t.cancelled) throw CancelledException()
-                    errors += "${s.name}: " + Errors.clean(e.message)
+                    val msg = Errors.clean(e.message)
+                    errors += "${s.name}: $msg"
                     dir.listFiles()?.forEach { it.deleteRecursively() }
+                    // Trang báo cần đăng nhập mà chưa đăng nhập: các cách sau cũng sẽ bị chặn,
+                    // dừng luôn để hiện nút Đăng nhập thay vì bắt bạn chờ.
+                    if (t.site.loginUrl != null && Errors.explain(msg, t.site).needsLogin &&
+                        !CookieJar.isLoggedIn(t.site)
+                    ) {
+                        errors += "(Bỏ qua các cách còn lại vì ${t.site.name} yêu cầu đăng nhập)"
+                        break
+                    }
                 }
             }
             if (!ok) throw IOException("all-failed")
