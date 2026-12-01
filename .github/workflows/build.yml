@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -23,6 +25,20 @@ jobs:
         with:
           name: VideoDL-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+
+      # Đăng APK lên mục Releases để tải thẳng bằng điện thoại (không phải giải nén zip).
+      # Link cố định: https://github.com/<chủ repo>/<repo>/releases/download/apk-moi-nhat/VideoDL.apk
+      - name: Publish APK to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk VideoDL.apk
+          gh release delete apk-moi-nhat --yes --cleanup-tag || true
+          gh release create apk-moi-nhat VideoDL.apk \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "APK mới nhất (nhánh $GITHUB_REF_NAME)" \
+            --notes "Bản build tự động từ commit $GITHUB_SHA trên nhánh $GITHUB_REF_NAME. Tải file VideoDL.apk bên dưới để cài."
 
   # Kiểm tra app-config.json có đúng cú pháp JSON trước khi nó đến tay người dùng
   check-config:
