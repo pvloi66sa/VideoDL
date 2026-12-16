@@ -325,7 +325,7 @@ object Engine {
             t.progress = -1
             changed()
             val saved = mutableListOf<FileItem>()
-            val files = mediaFiles(dir)
+            val files = dedupe(mediaFiles(dir))
             files.forEachIndexed { i, f ->
                 if (files.size > 1) { t.message = "Đang lưu ${i + 1}/${files.size}..."; changed(false) }
                 Gallery.save(app, Gallery.fixExt(f))?.let { saved += it }
@@ -362,6 +362,22 @@ object Engine {
             t.processId = null
             dir.deleteRecursively()
             changed()
+        }
+    }
+
+    /** Bỏ file trùng nội dung (cùng dung lượng và cùng mã băm), giữ file đầu tiên. */
+    private fun dedupe(files: List<File>): List<File> {
+        val seen = HashSet<String>()
+        return files.filter { f ->
+            val key = try {
+                val md = java.security.MessageDigest.getInstance("SHA-1")
+                f.inputStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n) }
+                }
+                f.length().toString() + ":" + md.digest().joinToString("") { "%02x".format(it) }
+            } catch (e: Exception) { f.name }
+            if (seen.add(key)) true else { f.delete(); false }
         }
     }
 
