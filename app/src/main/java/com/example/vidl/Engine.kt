@@ -297,7 +297,7 @@ object Engine {
                     dir.listFiles()?.forEach { it.deleteRecursively() }
                     // Trang báo cần đăng nhập mà chưa đăng nhập: các cách sau cũng sẽ bị chặn,
                     // dừng luôn để hiện nút Đăng nhập thay vì bắt bạn chờ.
-                    if (t.site.loginUrl != null && Errors.explain(msg, t.site).needsLogin &&
+                    if (t.site.loginUrl != null && Errors.explain(msg, t.site).definite &&
                         !CookieJar.isLoggedIn(t.site)
                     ) {
                         errors += "(Bỏ qua các cách còn lại vì ${t.site.name} yêu cầu đăng nhập)"
@@ -435,6 +435,62 @@ object Engine {
         addArgs(req, cfg.ytdlpArgs)
         addArgs(req, cfg.siteArgs[t.site.id])
 
+        execute(t, req)
+    }
+
+    /**
+     * Tải hình và tiếng nằm ở hai link riêng (Instagram, Facebook phát kiểu DASH) rồi ghép lại.
+     * Dựng sẵn thông tin video cho yt-dlp (--load-info-json) để nó tự tải cả hai và ghép bằng ffmpeg.
+     */
+    suspend fun runYtdlpPair(
+        t: Task, dir: File, videoUrl: String, audioUrl: String,
+        referer: String?, ua: String, title: String
+    ) {
+        if (!initDone.await()) throw IOException("yt-dlp chưa khởi tạo được")
+        val headers = org.json.JSONObject().put("User-Agent", ua)
+        if (referer != null) headers.put("Referer", referer)
+        fun fmt(id: String, url: String, ext: String, v: String, a: String) = org.json.JSONObject()
+            .put("format_id", id).put("url", url).put("ext", ext)
+            .put("vcodec", v).put("acodec", a)
+            .put("protocol", if (url.startsWith("https")) "https" else "http")
+            .put("http_headers", headers)
+        val name = safeName(title).ifEmpty { "video" }
+        val info = org.json.JSONObject()
+            .put("id", Integer.toHexString(videoUrl.hashCode()))
+            .put("title", name)
+            .put("ext", "mp4")
+            .put("extractor", "generic")
+            .put("extractor_key", "Generic")
+            .put("webpage_url", referer ?: videoUrl)
+            .put("http_headers", headers)
+            .put(
+                "formats", org.json.JSONArray()
+                    .put(fmt("v", videoUrl, "mp4", "avc1", "none"))
+                    .put(fmt("a", audioUrl, "m4a", "none", "mp4a"))
+            )
+        val infoFile = File(dir, "info.json").apply { writeText(info.toString()) }
+        val req = YoutubeDLRequest(emptyList<String>())
+        req.addOption("--load-info-json", infoFile.absolutePath)
+        req.addOption("-o", "${dir.absolutePath}/$name.%(ext)s")
+        req.addOption("--no-mtime")
+        req.addOption("--retries", "3")
+        if (t.audio) {
+            req.addOption("-f", "a")
+            req.addOption("-x")
+            req.addOption("--audio-format", "mp3")
+            req.addOption("--audio-quality", "0")
+        } else {
+            req.addOption("-f", "v+a/v")
+            req.addOption("--merge-output-format", "mp4")
+        }
+        try {
+            execute(t, req)
+        } finally {
+            infoFile.delete()
+        }
+    }
+
+    private suspend fun execute(t: Task, req: YoutubeDLRequest) {
         if (updating) {
             t.message = "Chờ cập nhật yt-dlp xong..."
             changed()
@@ -447,7 +503,10 @@ object Engine {
             t.processId = pid
             try {
                 YoutubeDL.getInstance().execute(req, pid) { p, _, line ->
-                    if (!t.cancelled) {
+                    if (t.cancelled) {
+                        // Bấm Dừng đúng lúc tiến trình vừa khởi động thì lệnh dừng đầu tiên có thể trượt
+                        try { YoutubeDL.getInstance().destroyProcessById(pid) } catch (_: Exception) {}
+                    } else {
                         if (p >= 0f) t.progress = p.toInt().coerceIn(0, 100)
                         if (line.isNotBlank()) t.message = prettyLine(line.trim())
                         changed(false)

@@ -44,7 +44,7 @@ class Config {
 
     // Dò video bằng trình duyệt (dùng cho mọi trang)
     var sniffInclude = "\\.(mp4|m3u8|mpd|webm|mov|m4v)(\\?|#|$)|mime_type=video|video/mp4|/playlist\\.m3u8"
-    var sniffExclude = "\\.(m4s|ts|jpe?g|png|gif|webp|svg|css|js|woff2?|ico)(\\?|#|$)|mime_type=audio|/audio/|^blob:|^data:"
+    var sniffExclude = "\\.(m4s|ts|jpe?g|png|gif|webp|svg|css|js|woff2?|ico)(\\?|#|$)|^blob:|^data:"
     var sniffFirst: List<String> = listOf("kuaishou", "threads")
     var sniffHiddenSec = 25
     var sniffVisibleSec = 150

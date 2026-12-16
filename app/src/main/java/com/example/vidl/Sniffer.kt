@@ -1,6 +1,7 @@
 package com.example.vidl
 
 import android.app.Dialog
+import android.util.Base64
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
@@ -11,6 +12,7 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.File
 import java.io.IOException
+import java.net.URLDecoder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -70,39 +72,83 @@ object Sniffer {
 
         val pick = choose(t, r) ?: throw IOException("thấy ${r.found.size} link nhưng không link nào là video tải được")
         r.title?.takeIf { it.isNotBlank() }?.let { if (t.title.isNullOrBlank()) t.title = it }
-        val name = Engine.safeName(r.title ?: "").ifEmpty { t.site.name } + " [" + Integer.toHexString(pick.url.hashCode()) + "]"
+        val video = pick.first
+        val audio = pick.second
+        val name = Engine.safeName(r.title ?: "").ifEmpty { t.site.name } + " [" + Integer.toHexString(video.url.hashCode()) + "]"
         t.message = "Đã tìm thấy video, đang tải..."
         Engine.changed()
-        Engine.runYtdlp(
-            t, dir, pick.url,
-            referer = pick.referer ?: r.pageUrl,
-            ua = r.ua,
-            cookieHeader = CookieJar.header(pick.url),
-            title = name
-        )
+        if (audio != null) {
+            // Hình và tiếng ở hai link riêng: tải cả hai rồi ghép
+            Engine.runYtdlpPair(t, dir, video.url, audio.url, video.referer ?: r.pageUrl, r.ua, name)
+        } else {
+            Engine.runYtdlp(
+                t, dir, video.url,
+                referer = video.referer ?: r.pageUrl,
+                ua = r.ua,
+                cookieHeader = CookieJar.header(video.url),
+                title = name
+            )
+        }
     }
 
-    /** Ưu tiên luồng m3u8/mpd (chọn được chất lượng); không có thì lấy file video lớn nhất. */
-    private fun choose(t: Task, r: Result): Found? {
-        val manifests = r.found.filter { isManifest(it.url) }
-        if (manifests.isNotEmpty()) {
-            return manifests.firstOrNull { it.url.contains("master", true) } ?: manifests.first()
+    /** Thẻ mã hóa Instagram/Facebook giấu trong tham số efg (base64 JSON), vd "...dash_baseline_1_v1" hay "..._audio". */
+    private fun efgTag(u: String): String {
+        val m = Regex("[?&]efg=([^&#]+)").find(u) ?: return ""
+        val raw = try { URLDecoder.decode(m.groupValues[1], "UTF-8") } catch (e: Exception) { m.groupValues[1] }
+        for (flags in intArrayOf(Base64.DEFAULT, Base64.URL_SAFE)) {
+            try { return String(Base64.decode(raw, flags), Charsets.UTF_8) } catch (_: Exception) {}
         }
+        return ""
+    }
+
+    private fun isAudio(u: String): Boolean =
+        u.contains("mime_type=audio", true) || u.contains("/audio/", true) || efgTag(u).contains("audio", true)
+
+    /** Link chỉ có hình, không có tiếng (luồng DASH của Instagram/Facebook). */
+    private fun isVideoOnly(u: String): Boolean {
+        val tag = efgTag(u)
+        return tag.contains("dash", true) && !tag.contains("audio", true) && !tag.contains("progressive", true)
+    }
+
+    private fun probeBest(t: Task, r: Result, list: List<Found>, minSize: Long, label: String): Found? {
         var best: Found? = null
         var bestSize = -2L
-        val files = r.found.take(12)
-        files.forEachIndexed { i, f ->
-            t.message = "Kiểm tra link ${i + 1}/${files.size}..."
+        list.forEachIndexed { i, f ->
+            t.message = "Kiểm tra $label ${i + 1}/${list.size}..."
             Engine.changed()
             val p = Http.probe(f.url, f.referer ?: r.pageUrl, r.ua, CookieJar.header(f.url), t) ?: return@forEachIndexed
-            val okType = p.type.startsWith("video") || p.type.contains("octet-stream") || p.type.isEmpty() ||
-                p.type.contains("mpegurl") || p.type.contains("dash")
+            val okType = p.type.startsWith("video") || p.type.startsWith("audio") || p.type.contains("octet-stream") ||
+                p.type.isEmpty() || p.type.contains("mpegurl") || p.type.contains("dash")
             if (!okType) return@forEachIndexed
-            // Không biết dung lượng (luồng chunked) vẫn nhận, nhưng xếp sau
-            if (p.size in 0..cfg.minFileSize) return@forEachIndexed
+            // Không biết dung lượng (luồng chunked, size = -1) vẫn nhận, nhưng xếp sau
+            if (p.size in 0..minSize) return@forEachIndexed
             if (p.size > bestSize) { bestSize = p.size; best = f }
         }
         return best
+    }
+
+    /**
+     * Ưu tiên luồng m3u8/mpd (chọn được chất lượng); không có thì lấy file video lớn nhất.
+     * Nếu file đó chỉ có hình (DASH), tìm thêm link tiếng lớn nhất để ghép.
+     */
+    private fun choose(t: Task, r: Result): Pair<Found, Found?>? {
+        val audios = r.found.filter { isAudio(it.url) }
+        val videos = r.found.filter { !isAudio(it.url) }
+        val manifests = videos.filter { isManifest(it.url) }
+        if (manifests.isNotEmpty()) {
+            return Pair(manifests.firstOrNull { it.url.contains("master", true) } ?: manifests.first(), null)
+        }
+        val video = probeBest(t, r, videos.take(12), cfg.minFileSize, "link video")
+        if (video == null) {
+            // Chỉ bắt được tiếng: vẫn dùng được khi người dùng chỉ cần MP3
+            if (t.audio) probeBest(t, r, audios.take(6), 10_000L, "link âm thanh")?.let { return Pair(it, null) }
+            return null
+        }
+        if (isVideoOnly(video.url) && audios.isNotEmpty()) {
+            val audio = probeBest(t, r, audios.take(6), 10_000L, "link âm thanh")
+            return Pair(video, audio)
+        }
+        return Pair(video, null)
     }
 
     private val rangeKeys = setOf("bytestart", "byteend", "range", "_nc_range")

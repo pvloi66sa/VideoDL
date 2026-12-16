@@ -88,7 +88,8 @@ object Gallery {
 
 /** Đổi thông báo lỗi kỹ thuật thành lời khuyên dễ hiểu. */
 object Errors {
-    class Explained(val hint: String, val needsLogin: Boolean)
+    /** needsLogin: nên gợi ý đăng nhập. definite: trang nói rõ cần đăng nhập (không phải chỉ đoán từ lỗi 403). */
+    class Explained(val hint: String, val needsLogin: Boolean, val definite: Boolean = needsLogin)
 
     fun clean(msg: String?): String {
         val m = (msg ?: "lỗi không rõ").trim()
@@ -120,6 +121,8 @@ object Errors {
                     else "Trang này yêu cầu đăng nhập hoặc video ở chế độ riêng tư.",
                     true
                 )
+            has("unsupported url") && !Prefs.sniffer ->
+                Explained("yt-dlp chưa hỗ trợ trang này. Bật \"Dò video bằng trình duyệt\" trong Cài đặt rồi thử lại.", false)
             has("unsupported url") && has("không thấy video") ->
                 Explained("Trang này chưa được hỗ trợ và không tìm thấy video nào khi mở trang. Kiểm tra lại link, hoặc mở link rồi bấm phát video trước khi tải.", false)
             has("http error 404", "not found", "has been removed", "deleted", "unavailable video", "video unavailable") ->
@@ -132,7 +135,8 @@ object Errors {
                 Explained(
                     "Trang từ chối truy cập (403). Thử cập nhật yt-dlp trong Cài đặt" +
                         (if (site.loginUrl != null) ", hoặc đăng nhập ${site.name}" else "") + " rồi thử lại.",
-                    site.loginUrl != null
+                    site.loginUrl != null,
+                    definite = false
                 )
             has("cần mở app") ->
                 Explained("Bước dò bằng trình duyệt cần app đang mở trên màn hình. Mở app rồi bấm Thử lại.", false)

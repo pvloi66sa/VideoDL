@@ -1,5 +1,5 @@
 {
-  "configVersion": 2,
+  "configVersion": 3,
   "message": "",
   "_ghiChu": "File này điều khiển cách app lấy video. Sửa rồi push là mọi máy đã cài tự dùng cấu hình mới ở lần mở app kế tiếp, KHÔNG cần cài lại APK. Mọi trường đều có thể bỏ trống; trường nào thiếu thì app dùng giá trị mặc định nằm sẵn trong APK.",
   "_vềUserAgent": "Chuỗi nhận dạng trình duyệt gửi kèm mỗi yêu cầu.",
@@ -31,7 +31,7 @@
   "siteArgs": {},
   "_vềDòVideo": "Khi yt-dlp không tải được, app mở trang trong trình duyệt nhúng và bắt link video trang tải về. sniffInclude/sniffExclude: mẫu nhận/loại link. sniffFirst: các trang dò bằng trình duyệt TRƯỚC khi thử yt-dlp. sniffHiddenSec/sniffVisibleSec: thời gian dò ngầm / dò có cửa sổ (giây).",
   "sniffInclude": "\\.(mp4|m3u8|mpd|webm|mov|m4v)(\\?|#|$)|mime_type=video|video/mp4|/playlist\\.m3u8",
-  "sniffExclude": "\\.(m4s|ts|jpe?g|png|gif|webp|svg|css|js|woff2?|ico)(\\?|#|$)|mime_type=audio|/audio/|^blob:|^data:",
+  "sniffExclude": "\\.(m4s|ts|jpe?g|png|gif|webp|svg|css|js|woff2?|ico)(\\?|#|$)|^blob:|^data:",
   "sniffFirst": [
     "kuaishou",
     "threads"

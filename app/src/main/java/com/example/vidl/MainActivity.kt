@@ -113,7 +113,8 @@ class MainActivity : AppCompatActivity() {
                         renderSystem()
                     }
                 }
-                launch { Engine.filesChanged.collect { refreshFiles() } }
+                // Chỉ nạp lại danh sách file khi đang mở tab "Đã tải" (mở tab là tự nạp)
+                launch { Engine.filesChanged.collect { if (currentTab == 1) refreshFiles() } }
             }
         }
     }
@@ -517,19 +518,24 @@ class MainActivity : AppCompatActivity() {
         val tasks = Engine.tasks.toList()
         val ids = tasks.map { it.id }.toSet()
         rows.keys.retainAll(ids)
-        queueList.removeAllViews()
-        for (t in tasks) {
-            val r = rows.getOrPut(t.id) { TaskRow(t) }
-            r.update()
-            (r.root.parent as? ViewGroup)?.removeView(r.root)
-            queueList.addView(r.root, ui.lp(8))
+        val wanted = tasks.map { t -> rows.getOrPut(t.id) { TaskRow(t) } }
+        // Chỉ dựng lại danh sách khi thứ tự thay đổi; tiến độ thì cập nhật tại chỗ
+        val same = wanted.isNotEmpty() && queueList.childCount == wanted.size &&
+            wanted.indices.all { queueList.getChildAt(it) === wanted[it].root }
+        if (!same) {
+            queueList.removeAllViews()
+            for (r in wanted) {
+                (r.root.parent as? ViewGroup)?.removeView(r.root)
+                queueList.addView(r.root, ui.lp(8))
+            }
+            if (tasks.isEmpty()) {
+                queueList.addView(ui.body(
+                    "Chưa có lượt tải nào. Dán link rồi bấm Tải xuống — có thể dán nhiều link cùng lúc. " +
+                        "Việc tải vẫn chạy khi bạn chuyển sang app khác.", 13f, ui.sub
+                ), ui.lp(4))
+            }
         }
-        if (tasks.isEmpty()) {
-            queueList.addView(ui.body(
-                "Chưa có lượt tải nào. Dán link rồi bấm Tải xuống — có thể dán nhiều link cùng lúc. " +
-                    "Việc tải vẫn chạy khi bạn chuyển sang app khác.", 13f, ui.sub
-            ), ui.lp(4))
-        }
+        wanted.forEach { it.update() }
         val active = tasks.count { !it.finished }
         val finished = tasks.size - active
         queueTitle.text = if (active > 0) "Hàng đợi · đang xử lý $active" else "Hàng đợi"
