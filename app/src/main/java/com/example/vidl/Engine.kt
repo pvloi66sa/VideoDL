@@ -340,7 +340,7 @@ object Engine {
             t.state = TaskState.DONE
             t.progress = 100
             if (t.title.isNullOrBlank()) t.title = saved.first().name
-            t.message = describe(saved)
+            t.message = describe(saved) + (t.note?.let { "\n⚠ $it" } ?: "")
             _files.value = counter.incrementAndGet()
             Notifier.done(app, t)
         } catch (e: CancelledException) {

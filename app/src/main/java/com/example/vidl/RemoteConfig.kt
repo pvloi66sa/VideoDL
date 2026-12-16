@@ -27,6 +27,7 @@ class Config {
     var shareReferer = "https://www.iesdouyin.com/"
     var notePageUrl = "https://www.iesdouyin.com/share/note/{id}/"
     var noteWebUrl = "https://www.douyin.com/note/{id}"
+    var slidesPageUrl = "https://www.iesdouyin.com/share/slides/{id}/"
     var routerDataRegex = "window\\._ROUTER_DATA\\s*=\\s*"
     var videoPageUrl = "https://www.douyin.com/video/{id}"
     var detailApiPath = "/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383" +
@@ -88,6 +89,7 @@ object ConfigRepo {
         c.shareReferer = str("shareReferer", c.shareReferer)
         c.notePageUrl = str("notePageUrl", c.notePageUrl)
         c.noteWebUrl = str("noteWebUrl", c.noteWebUrl)
+        c.slidesPageUrl = str("slidesPageUrl", c.slidesPageUrl)
         c.routerDataRegex = rx("routerDataRegex", c.routerDataRegex)
         c.videoPageUrl = str("videoPageUrl", c.videoPageUrl)
         c.detailApiPath = str("detailApiPath", c.detailApiPath)

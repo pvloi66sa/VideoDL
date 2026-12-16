@@ -36,7 +36,7 @@ private const val JS_HOOK = """
           if(su.indexOf('/aweme/')>=0){
             r.clone().text().then(function(t){
               push(short(su)+':'+r.status+':'+t.length);
-              if(su.indexOf('aweme/detail')>=0 && t.length>50) window.__vdCap=t;
+              if((su.indexOf('aweme/detail')>=0||su.indexOf('slidesinfo')>=0) && t.length>50) window.__vdCap=t;
             });
           }
         }catch(e){}
@@ -54,7 +54,7 @@ private const val JS_HOOK = """
         if(u.indexOf('/aweme/')>=0){
           var t=(x.responseType===''||x.responseType==='text')?x.responseText:'';
           push(short(u)+':'+x.status+':'+t.length);
-          if(u.indexOf('aweme/detail')>=0 && t.length>50) window.__vdCap=t;
+          if((u.indexOf('aweme/detail')>=0||u.indexOf('slidesinfo')>=0) && t.length>50) window.__vdCap=t;
         }
       }catch(e){}
     });
@@ -280,6 +280,9 @@ object Douyin {
             post.images.none { it.liveUrls.isNotEmpty() }
         ) {
             post = withLivePhotos(t, id, post)
+            if (post.images.none { it.liveUrls.isNotEmpty() }) {
+                t.note = "chỉ lấy được ảnh tĩnh: Douyin không cho lấy phần chuyển động của ảnh động từ ngoài app Douyin"
+            }
         }
         if (post != null && (post.isImagePost || t.cover)) {
             val name = Engine.safeName(post.title ?: web.title ?: "").take(50).trim().ifEmpty { "douyin" } + " [$id]"
@@ -297,13 +300,24 @@ object Douyin {
     private fun withLivePhotos(t: Task, id: String, post: PostInfo): PostInfo {
         if (Engine.host() == null) return post
         status(t, "Douyin: tìm phần chuyển động của ảnh động...")
-        val r = try {
-            runWebStage(t, id, false, 25, pageUrl = cfg.noteWebUrl.replace("{id}", id), needLive = true)
-        } catch (e: CancelledException) {
-            throw e
-        } catch (e: Exception) {
-            null
-        } ?: return post
+        var r: WebResult? = null
+        for ((page, ua) in listOf(
+            cfg.slidesPageUrl.replace("{id}", id) to cfg.mobileUa,   // trang chia sẻ dành riêng cho ảnh động
+            cfg.noteWebUrl.replace("{id}", id) to cfg.desktopUa      // trang bài trên douyin.com
+        )) {
+            t.check()
+            val got = try {
+                runWebStage(t, id, false, 15, pageUrl = page, needLive = true, ua = ua)
+            } catch (e: CancelledException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            } ?: continue
+            r = got
+            val live = got.post?.images?.any { it.liveUrls.isNotEmpty() } == true
+            if (live || got.domVideos.isNotEmpty()) break
+        }
+        if (r == null) return post
         // Dữ liệu chi tiết có ảnh động: dùng luôn (đủ cả ảnh lẫn video từng ảnh)
         r.post?.takeIf { p -> p.images.any { it.liveUrls.isNotEmpty() } }?.let { p ->
             return PostInfo(p.title ?: post.title, p.images, p.musicUrls.ifEmpty { post.musicUrls }, p.coverUrls.ifEmpty { post.coverUrls })
@@ -524,6 +538,7 @@ object Douyin {
     private fun runWebStage(
         t: Task, id: String, visible: Boolean, timeoutSec: Long,
         pageUrl: String = cfg.videoPageUrl.replace("{id}", id), needLive: Boolean = false,
+        ua: String = cfg.desktopUa,
         onUserClose: (() -> Unit)? = null
     ): WebResult? {
         val act = Engine.host() ?: throw IOException("cần mở app để dùng trình duyệt nhúng")
@@ -560,7 +575,7 @@ object Douyin {
             .replace("__DOFETCH__", if (hookOk) "false" else "true")
 
         act.runOnUiThread {
-            val web = WebUi.newWebView(act, cfg.desktopUa)
+            val web = WebUi.newWebView(act, ua)
             if (hookOk) {
                 try { WebViewCompat.addDocumentStartJavaScript(web, JS_HOOK, setOf("*")) } catch (_: Exception) {}
             }
@@ -605,7 +620,12 @@ object Douyin {
                             hasRd = o.optBoolean("rd")
                             val api = o.optString("api")
                             if (api.isNotEmpty()) {
-                                val d = JSONObject(api).optJSONObject("aweme_detail")
+                                val aj = JSONObject(api)
+                                val d = aj.optJSONObject("aweme_detail")
+                                    ?: aj.optJSONArray("aweme_details")?.let { arr ->
+                                        (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                                            .firstOrNull { it.optString("aweme_id") == id }
+                                    }
                                 if (d != null && d.optString("aweme_id") == id) {
                                     absorbDetail(d, urls, videoIds)?.let { title = it }
                                     post = parsePost(d)

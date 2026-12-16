@@ -61,6 +61,7 @@ class Task(
     @Volatile var results: List<FileItem> = emptyList()   // mọi file đã lưu (bài đăng nhiều ảnh)
     @Volatile var savedCount = 0
     @Volatile var method: String? = null      // cách đã tải thành công
+    @Volatile var note: String? = null        // lưu ý thêm khi tải xong (vd. ảnh động chỉ lấy được ảnh tĩnh)
     @Volatile var cancelled = false
     @Volatile var processId: String? = null
     @Volatile var douyinId: String? = null
