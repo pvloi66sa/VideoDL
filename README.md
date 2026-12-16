@@ -11,19 +11,26 @@ và gần như mọi trang có video.
 - **Tải nền**: chuyển sang app khác hay xoay màn hình vẫn tải tiếp. Thông báo hiện tiến độ và báo khi
   xong (bấm vào là mở video).
 - **Nhận diện trang** ngay khi dán link; **gợi ý link vừa sao chép** khi mở app.
-- **Chất lượng** 1080p / 720p / 480p / nhỏ nhất hoặc **chỉ lấy MP3**. App nhớ lựa chọn của bạn.
+- **Bài đăng ảnh TikTok và Douyin**: tải toàn bộ ảnh theo đúng thứ tự (01, 02...), không watermark.
+  **Ảnh động** (live photo / 实况) của Douyin lưu cả ảnh tĩnh lẫn đoạn video chuyển động
+  (tắt được trong Cài đặt). Ảnh lưu vào `Pictures/VideoDL`, hiện ngay trong Thư viện ảnh.
+- **Lấy gì**: Video (chọn 1080p / 720p / 480p / nhỏ nhất), **MP3** (bài ảnh thì lấy nhạc nền), hoặc
+  **Ảnh bìa** (thumbnail, JPG). App nhớ lựa chọn của bạn.
 - **Đăng nhập trang web** (tab Cài đặt): với trang chỉ cho tải khi đã đăng nhập (Instagram,
   Facebook, X, Threads, Xiaohongshu…) hoặc video riêng tư. Phiên đăng nhập chỉ lưu trên máy.
 - **Dò video bằng trình duyệt**: khi yt-dlp không hỗ trợ hoặc bị chặn, app mở trang trong trình
   duyệt nhúng, bắt link video (mp4, luồng m3u8/mpd) mà trang tải về rồi tải bản tốt nhất.
-- **Đã tải**: xem, lọc Video/Âm thanh, phát, chia sẻ, xóa file trong `Movies/VideoDL` và `Music/VideoDL`.
+- **Đã tải**: lọc Video / Ảnh / Âm thanh, tìm theo tên, xem, chia sẻ (cả bộ ảnh một lần), xóa.
+- Lượt tải xong hiện ảnh thu nhỏ của các file, bấm vào là mở.
+- Tùy chọn **tự tải khi chia sẻ link vào app**.
 - Lỗi được giải thích bằng lời dễ hiểu kèm gợi ý (đăng nhập, cập nhật yt-dlp…).
 
 ## App thử những cách nào
 
 | Trang | Thứ tự |
 |---|---|
-| Douyin | Trang chia sẻ di động + ttwid → trình duyệt nhúng → yt-dlp |
+| Douyin | Trang chia sẻ di động + ttwid (video hoặc bài ảnh) → trình duyệt nhúng → yt-dlp |
+| TikTok | Đọc trang (nhận bài ảnh) → yt-dlp (video) → tải video từ dữ liệu trang → dò bằng trình duyệt |
 | Kuaishou, Threads (sửa được qua `sniffFirst`) | Dò bằng trình duyệt → yt-dlp |
 | YouTube, SoundCloud | yt-dlp |
 | Mọi trang khác | yt-dlp → dò bằng trình duyệt |
@@ -78,7 +85,9 @@ nhất, tải `VideoDL-debug-apk` trong mục Artifacts.
 |---|---|
 | `MainActivity.kt` | Giao diện 3 tab: Tải xuống, Đã tải, Cài đặt |
 | `Engine.kt` | Hàng đợi, thứ tự các cách tải, chạy yt-dlp |
-| `Douyin.kt` | Ba cách lấy video Douyin |
+| `Douyin.kt` | Ba cách lấy video / bài ảnh Douyin |
+| `TikTok.kt` | Bài ảnh TikTok, tải video từ dữ liệu trang |
+| `Images.kt` | Tải bài đăng ảnh, ảnh động, nhạc nền, ảnh bìa |
 | `Sniffer.kt` | Dò video bằng trình duyệt nhúng cho mọi trang |
 | `Sites.kt` | Danh sách trang, nhận diện link, trang đăng nhập |
 | `Http.kt` | Kết nối mạng, phiên đăng nhập (cookies.txt cho yt-dlp) |

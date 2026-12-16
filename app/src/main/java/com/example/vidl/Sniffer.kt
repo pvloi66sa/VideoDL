@@ -35,12 +35,15 @@ private const val JS_SNIFF = """
     var ms=document.querySelectorAll('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"],meta[name="twitter:player:stream"]');
     for(var k=0;k<ms.length;k++){ var c=ms[k].getAttribute('content'); if(c) out.push(c); }
   }catch(e){}
-  var t='';
+  var t='', img='';
   try{
     var og=document.querySelector('meta[property="og:title"]');
     t=(og&&og.getAttribute('content'))||document.title||'';
+    var oi=document.querySelector('meta[property="og:image"],meta[property="og:image:secure_url"],meta[name="twitter:image"]');
+    img=(oi&&oi.getAttribute('content'))||'';
+    if(!img){ var v0=document.querySelector('video[poster]'); if(v0) img=v0.poster||''; }
   }catch(e){}
-  return JSON.stringify({t:t, u:out, n:document.querySelectorAll('video').length});
+  return JSON.stringify({t:t, u:out, img:img, n:document.querySelectorAll('video').length});
 })()
 """
 
@@ -53,7 +56,7 @@ object Sniffer {
     private val cfg get() = ConfigRepo.cfg
 
     private class Found(val url: String, val referer: String?, val fromDom: Boolean)
-    private class Result(val found: List<Found>, val title: String?, val ua: String, val pageUrl: String)
+    private class Result(val found: List<Found>, val title: String?, val ua: String, val pageUrl: String, val image: String?)
 
     private fun isManifest(u: String) = Regex("\\.(m3u8|mpd)(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(u)
 
@@ -62,6 +65,20 @@ object Sniffer {
         Engine.changed()
         var r = stage(t, false, cfg.sniffHiddenSec.toLong())
         t.check()
+        if (t.cover) {
+            // Chế độ ảnh bìa: lấy ảnh đại diện trang (og:image / poster của video)
+            var img = r.image
+            if (img.isNullOrEmpty()) {
+                r = stage(t, true, cfg.sniffVisibleSec.toLong())
+                img = r.image
+            }
+            if (img.isNullOrEmpty()) throw IOException("trang không có ảnh bìa")
+            r.title?.takeIf { it.isNotBlank() }?.let { if (t.title.isNullOrBlank()) t.title = it }
+            val name = Engine.safeName(r.title ?: "").ifEmpty { t.site.name } + " cover"
+            Images.downloadAny(t, listOf(img), dir, name, "jpg", r.pageUrl, r.ua, CookieJar.header(img))
+                ?: throw IOException("không tải được ảnh bìa")
+            return
+        }
         if (r.found.isEmpty()) {
             t.message = "Mở trang để bạn xem: bấm phát video hoặc đăng nhập nếu trang yêu cầu..."
             Engine.changed()
@@ -175,6 +192,7 @@ object Sniffer {
         val found = LinkedHashMap<String, Found>()
         val latch = CountDownLatch(1)
         var title: String? = null
+        var image: String? = null
         var firstAt = 0L
         var webRef: WebView? = null
         var dialogRef: Dialog? = null
@@ -236,6 +254,11 @@ object Sniffer {
                         try {
                             val o = JSONObject(jsString(raw).ifEmpty { "{}" })
                             o.optString("t").takeIf { it.isNotBlank() }?.let { title = it }
+                            o.optString("img").takeIf { it.startsWith("http") || it.startsWith("//") }?.let {
+                                image = Images.normUrl(it)
+                                // Chỉ cần ảnh bìa: có ảnh là xong
+                                if (t.cover && firstAt == 0L) firstAt = System.currentTimeMillis() - 10_000
+                            }
                             val a = o.optJSONArray("u")
                             if (a != null) for (i in 0 until a.length()) consider(a.optString(i), web.url, true)
                         } catch (_: Exception) {}
@@ -263,6 +286,6 @@ object Sniffer {
         }
         t.check()
         val list = synchronized(found) { found.values.toList() }
-        return Result(list, title, ua, pageUrl)
+        return Result(list, title, ua, pageUrl, image)
     }
 }

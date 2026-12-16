@@ -8,34 +8,72 @@ import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import java.io.File
 
-/** Lưu file vào Thư viện máy (Movies/VideoDL, Music/VideoDL) và liệt kê lại. */
+/** Lưu file vào Thư viện máy (Movies/VideoDL, Music/VideoDL, Pictures/VideoDL) và liệt kê lại. */
 object Gallery {
 
     private val knownMime = mapOf(
         "mp4" to "video/mp4", "m4v" to "video/mp4", "mov" to "video/quicktime",
         "webm" to "video/webm", "mkv" to "video/x-matroska",
         "mp3" to "audio/mpeg", "m4a" to "audio/mp4", "aac" to "audio/aac",
-        "opus" to "audio/ogg", "ogg" to "audio/ogg", "flac" to "audio/flac", "wav" to "audio/x-wav"
+        "opus" to "audio/ogg", "ogg" to "audio/ogg", "flac" to "audio/flac", "wav" to "audio/x-wav",
+        "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "png" to "image/png", "webp" to "image/webp",
+        "gif" to "image/gif", "heic" to "image/heic", "heif" to "image/heif", "avif" to "image/avif"
     )
+
+    val imageExts = setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif")
 
     fun mimeOf(file: File): String {
         val ext = file.extension.lowercase()
         return knownMime[ext] ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "video/mp4"
     }
 
+    /** Đoán đuôi file thật từ vài byte đầu (máy chủ ảnh hay trả webp/jpeg không khớp đuôi trong link). */
+    fun sniffExt(file: File): String? {
+        val h = ByteArray(16)
+        val n = try { file.inputStream().use { it.read(h) } } catch (e: Exception) { -1 }
+        if (n < 12) return null
+        fun at(i: Int, s: String) = s.indices.all { h[i + it] == s[it].code.toByte() }
+        return when {
+            h[0] == 0xFF.toByte() && h[1] == 0xD8.toByte() -> "jpg"
+            h[0] == 0x89.toByte() && at(1, "PNG") -> "png"
+            at(0, "RIFF") && at(8, "WEBP") -> "webp"
+            at(0, "GIF8") -> "gif"
+            at(4, "ftyp") && (at(8, "heic") || at(8, "heix") || at(8, "mif1") || at(8, "msf1")) -> "heic"
+            at(4, "ftyp") && at(8, "avif") -> "avif"
+            at(4, "ftyp") && (at(8, "M4A ") || at(8, "M4B ")) -> "m4a"
+            at(4, "ftyp") -> "mp4"
+            at(0, "ID3") || (h[0] == 0xFF.toByte() && (h[1].toInt() and 0xE0) == 0xE0) -> "mp3"
+            at(0, "\u001aE") -> "webm"
+            else -> null
+        }
+    }
+
+    /** Đổi đuôi file cho khớp nội dung thật. */
+    fun fixExt(file: File): File {
+        val ext = sniffExt(file) ?: return file
+        if (file.extension.equals(ext, true) || (ext == "jpg" && file.extension.equals("jpeg", true))) return file
+        val out = File(file.parentFile, file.nameWithoutExtension + "." + ext)
+        return if (file.renameTo(out)) out else file
+    }
+
+    private fun kindOf(mime: String) = when {
+        mime.startsWith("audio") -> Kind.AUDIO
+        mime.startsWith("image") -> Kind.IMAGE
+        else -> Kind.VIDEO
+    }
+
     fun save(ctx: Context, file: File): FileItem? {
         val mime = mimeOf(file)
-        val isAudio = mime.startsWith("audio")
-        val collection = if (isAudio) {
-            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        } else {
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val kind = kindOf(mime)
+        val (collection, base) = when (kind) {
+            Kind.AUDIO -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_MUSIC
+            Kind.IMAGE -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_PICTURES
+            Kind.VIDEO -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_MOVIES
         }
-        val folder = (if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES) + "/VideoDL"
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "$base/VideoDL")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val resolver = ctx.contentResolver
@@ -46,7 +84,7 @@ object Gallery {
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
-            val item = FileItem(uri, file.name, file.length(), System.currentTimeMillis() / 1000, mime, isAudio)
+            val item = FileItem(uri, file.name, file.length(), System.currentTimeMillis() / 1000, mime, kind)
             file.delete()
             item
         } catch (e: Exception) {
@@ -58,14 +96,16 @@ object Gallery {
     fun query(ctx: Context): List<FileItem> {
         val out = mutableListOf<FileItem>()
         val sets = listOf(
-            Triple(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), "Movies/VideoDL%", false),
-            Triple(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), "Music/VideoDL%", true)
+            Triple(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), "Movies/VideoDL%", Kind.VIDEO),
+            Triple(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), "Music/VideoDL%", Kind.AUDIO),
+            Triple(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), "Pictures/VideoDL%", Kind.IMAGE)
         )
         val proj = arrayOf(
             MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.DATE_ADDED, MediaStore.MediaColumns.MIME_TYPE
         )
-        for ((base, like, audio) in sets) {
+        val fallback = mapOf(Kind.VIDEO to "video/mp4", Kind.AUDIO to "audio/mpeg", Kind.IMAGE to "image/jpeg")
+        for ((base, like, kind) in sets) {
             try {
                 ctx.contentResolver.query(
                     base, proj, MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?", arrayOf(like), null
@@ -75,14 +115,14 @@ object Gallery {
                             FileItem(
                                 ContentUris.withAppendedId(base, c.getLong(0)),
                                 c.getString(1) ?: "?", c.getLong(2), c.getLong(3),
-                                c.getString(4) ?: (if (audio) "audio/mpeg" else "video/mp4"), audio
+                                c.getString(4) ?: fallback.getValue(kind), kind
                             )
                         )
                     }
                 }
             } catch (_: Exception) {}
         }
-        return out.sortedByDescending { it.added }
+        return out.sortedWith(compareByDescending<FileItem> { it.added }.thenBy { it.name })
     }
 }
 

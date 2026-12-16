@@ -135,7 +135,7 @@ object Douyin {
 
     /** res = cạnh dài của khung hình (0 = không rõ). */
     private class Cand(val url: String, val ua: String, val res: Int = 0)
-    private class WebResult(val cands: List<Cand>, val videoIds: Set<String>, val title: String?)
+    private class WebResult(val cands: List<Cand>, val videoIds: Set<String>, val title: String?, val post: PostInfo?)
 
     private fun status(t: Task, s: String) {
         t.message = s
@@ -172,7 +172,7 @@ object Douyin {
         try {
             val ck = "ttwid=" + ttwid()
             val web = resolveShare(t, id, ck)
-            downloadBest(t, web, id, dir, ck)
+            deliver(t, web, id, dir, ck, cfg.mobileUa)
         } catch (e: CancelledException) {
             throw e
         } catch (e: Exception) {
@@ -218,8 +218,31 @@ object Douyin {
         return v
     }
 
+    /**
+     * Đọc trang chia sẻ. Bài video nằm ở /share/video/, bài đăng ảnh (图文) ở /share/note/;
+     * thử lần lượt cho tới khi có dữ liệu dùng được.
+     */
     private fun resolveShare(t: Task, id: String, cookie: String): WebResult {
-        val conn = Http.open(cfg.sharePageUrl.replace("{id}", id), cfg.shareReferer, cfg.mobileUa, cookie, t)
+        var lastErr: Exception? = null
+        for (tpl in listOf(cfg.sharePageUrl, cfg.notePageUrl).distinct()) {
+            t.check()
+            try {
+                val r = readSharePage(t, tpl.replace("{id}", id), cookie)
+                if (r.cands.isNotEmpty() || r.post?.isImagePost == true ||
+                    (t.cover && r.post?.coverUrls?.isNotEmpty() == true)
+                ) return r
+                lastErr = IOException("không có link phát trong dữ liệu")
+            } catch (e: CancelledException) {
+                throw e
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        throw lastErr ?: IOException("trang chia sẻ không có dữ liệu")
+    }
+
+    private fun readSharePage(t: Task, url: String, cookie: String): WebResult {
+        val conn = Http.open(url, cfg.shareReferer, cfg.mobileUa, cookie, t)
         val html = try { conn.inputStream.bufferedReader().use { it.readText() } } finally { conn.disconnect() }
         val m = Regex(cfg.routerDataRegex).find(html)
             ?: throw IOException("trang chia sẻ không có dữ liệu (${html.length} ký tự)")
@@ -232,12 +255,59 @@ object Douyin {
         val cands = mutableListOf<Cand>()
         val ids = linkedSetOf<String>()
         val title = absorbDetail(item, cands, ids)
-        if (cands.isEmpty()) throw IOException("không có link phát trong dữ liệu (có thể là bài đăng ảnh)")
         // playwm = bản có watermark, play = bản gốc
         return WebResult(
             cands.map { Cand(it.url.replace(cfg.watermarkFrom, cfg.watermarkTo), it.ua, it.res) }.distinctBy { it.url },
-            ids, title
+            ids, title, parsePost(item)
         )
+    }
+
+    /** Chọn cách tải theo loại bài: bài ảnh / ảnh bìa thì tải ảnh, còn lại tải video. */
+    private suspend fun deliver(t: Task, web: WebResult, id: String, dir: File, cookie: String?, ua: String) {
+        val post = web.post
+        if (post != null && (post.isImagePost || t.cover)) {
+            val name = Engine.safeName(post.title ?: web.title ?: "").take(50).trim().ifEmpty { "douyin" } + " [$id]"
+            Images.downloadPost(t, post, dir, name, REFERER, ua, cookie)
+            return
+        }
+        downloadBest(t, web, id, dir, cookie)
+    }
+
+    /** Đọc ảnh, ảnh động, nhạc nền, ảnh bìa — chấp nhận cả kiểu tên trường của API (snake_case) và web (camelCase). */
+    private fun parsePost(d: JSONObject): PostInfo {
+        val imgs = mutableListOf<PostImage>()
+        val arr = d.optJSONArray("images") ?: d.optJSONObject("image_post_info")?.optJSONArray("images")
+        if (arr != null) for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            // url_list là ảnh gốc không watermark (download_url_list mới có watermark)
+            val urls = Images.urlList(o) + Images.urlList(o.optJSONObject("display_image"))
+            if (urls.isEmpty()) continue
+            // Ảnh động (实况): mỗi ảnh có object "video" riêng chứa đoạn chuyển động
+            val live = mutableListOf<Cand>()
+            o.optJSONObject("video")?.let { collectPlayUrls(it, live) }
+            val liveUrls = live.map { normUrl(it.url).replace(cfg.watermarkFrom, cfg.watermarkTo) }
+                .filter { looksLikeVideoUrl(it) }.distinct()
+            imgs += PostImage(urls.distinct(), liveUrls)
+        }
+        val music = mutableListOf<String>()
+        d.optJSONObject("music")?.let { m ->
+            for (k in listOf("play_url", "playUrl")) {
+                val p = m.optJSONObject(k) ?: continue
+                music += Images.urlList(p)
+                p.optString("uri").takeIf { it.startsWith("http") }?.let { music += it }
+            }
+            m.optString("playUrl").takeIf { it.startsWith("http") }?.let { music += it }
+        }
+        val cover = mutableListOf<String>()
+        val video = d.optJSONObject("video")
+        if (video != null) for (k in listOf("origin_cover", "originCover", "cover", "dynamic_cover", "coverUrlList")) {
+            when (val v = video.opt(k)) {
+                is JSONObject -> cover += Images.urlList(v)
+                is JSONArray -> cover += Images.strings(v)
+                is String -> Images.normUrl(v).takeIf { it.startsWith("http") }?.let { cover += it }
+            }
+        }
+        return PostInfo(d.optString("desc").takeIf { it.isNotBlank() }, imgs, music.distinct(), cover.distinct())
     }
 
     // ---------------------------------------------------------------- Đọc dữ liệu video
@@ -246,7 +316,7 @@ object Douyin {
     private fun findItem(node: Any?): JSONObject? {
         when (node) {
             is JSONObject -> {
-                if (node.has("video") && node.has("desc") && node.optJSONObject("video") != null) return node
+                if (node.has("desc") && (node.optJSONObject("video") != null || node.optJSONArray("images") != null)) return node
                 for (k in node.keys()) findItem(node.opt(k))?.let { return it }
             }
             is JSONArray -> for (i in 0 until node.length()) findItem(node.opt(i))?.let { return it }
@@ -290,7 +360,7 @@ object Douyin {
         when (node) {
             is JSONObject -> {
                 val aid = node.optString("awemeId").ifEmpty { node.optString("aweme_id") }
-                if (aid == id && node.optJSONObject("video") != null) return node
+                if (aid == id && (node.optJSONObject("video") != null || node.optJSONArray("images") != null)) return node
                 for (k in node.keys()) findAwemeById(node.opt(k), id)?.let { return it }
             }
             is JSONArray -> for (i in 0 until node.length()) findAwemeById(node.opt(i), id)?.let { return it }
@@ -336,7 +406,7 @@ object Douyin {
     }
 
     private fun absorbDetail(d: JSONObject, out: MutableList<Cand>, ids: MutableSet<String>): String? {
-        val video = d.optJSONObject("video") ?: return null
+        val video = d.optJSONObject("video") ?: return d.optString("desc")
         val tmp = mutableListOf<Cand>()
         collectPlayUrls(video, tmp)
         for (c in tmp) {
@@ -357,7 +427,7 @@ object Douyin {
         val id = videoId(t)
         val web = fetchViaWebView(t, id)
         val ck = ttwidFile().takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }?.let { "ttwid=$it" }
-        downloadBest(t, web, id, dir, ck)
+        deliver(t, web, id, dir, ck, cfg.desktopUa)
     }
 
     private fun summarizeDiag(raw: String) {
@@ -405,6 +475,9 @@ object Douyin {
         val act = Engine.host() ?: throw IOException("cần mở app để dùng trình duyệt nhúng")
         val latch = CountDownLatch(1)
         val urls = mutableListOf<Cand>()
+        var post: PostInfo? = null
+        // Đã có đủ dữ liệu: link video, hoặc bài đăng ảnh, hoặc ảnh bìa khi chỉ cần ảnh bìa
+        fun got() = urls.isNotEmpty() || post?.isImagePost == true || (t.cover && post?.coverUrls?.isNotEmpty() == true)
         val videoIds = linkedSetOf<String>()
         var title: String? = null
         var rdDone = false
@@ -439,7 +512,7 @@ object Douyin {
                     )
                 )
                 p.dialog.setOnDismissListener {
-                    if (urls.isEmpty()) onUserClose?.invoke()
+                    if (!got()) onUserClose?.invoke()
                     latch.countDown()
                 }
                 p.dialog.show()
@@ -469,20 +542,24 @@ object Douyin {
                                 val d = JSONObject(api).optJSONObject("aweme_detail")
                                 if (d != null && d.optString("aweme_id") == id) {
                                     absorbDetail(d, urls, videoIds)?.let { title = it }
+                                    post = parsePost(d)
                                 }
                             }
                         } catch (_: Exception) {}
 
-                        if (urls.isNotEmpty()) {
+                        if (got()) {
                             latch.countDown()
                         } else if (hasRd && !rdDone) {
                             rdDone = true
                             web.evaluateJavascript(JS_RD) { raw2 ->
                                 try {
                                     val d = findAwemeById(JSONObject(jsString(raw2)), id)
-                                    if (d != null) absorbDetail(d, urls, videoIds)?.let { title = it }
+                                    if (d != null) {
+                                        absorbDetail(d, urls, videoIds)?.let { title = it }
+                                        post = parsePost(d)
+                                    }
                                 } catch (_: Exception) {}
-                                if (urls.isNotEmpty()) latch.countDown() else handler.postDelayed(this, 1000)
+                                if (got()) latch.countDown() else handler.postDelayed(this, 1000)
                             }
                         } else {
                             handler.postDelayed(this, 1000)
@@ -503,9 +580,9 @@ object Douyin {
         t.check()
 
         val all = synchronized(urls) { urls.distinctBy { it.url } }
-        if (all.isEmpty()) return null
+        if (all.isEmpty() && !got()) return null
         all.forEach { c -> Regex("video_id=([0-9A-Za-z]{10,})").find(c.url)?.let { videoIds.add(it.groupValues[1]) } }
-        return WebResult(all, videoIds, title)
+        return WebResult(all, videoIds, title, post)
     }
 
     // ---------------------------------------------------------------- Chọn bản và tải

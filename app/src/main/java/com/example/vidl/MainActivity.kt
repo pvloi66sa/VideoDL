@@ -25,7 +25,6 @@ import android.view.ViewOutlineProvider
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -66,7 +65,7 @@ class MainActivity : AppCompatActivity() {
     private var clipPending: String = ""
     private lateinit var qualityButton: Button
     private lateinit var qualityHint: TextView
-    private lateinit var audioOnly: CheckBox
+    private lateinit var modeSeg: Ui.Segmented
     private lateinit var downloadButton: Button
     private lateinit var statusText: TextView
     private lateinit var queueTitle: TextView
@@ -77,8 +76,9 @@ class MainActivity : AppCompatActivity() {
     // Trang Đã tải
     private lateinit var filesList: LinearLayout
     private lateinit var filesSummary: TextView
-    private val filterButtons = mutableListOf<Button>()
-    private var filter = 0            // 0 tất cả, 1 video, 2 âm thanh
+    private lateinit var filterSeg: Ui.Segmented
+    private lateinit var searchBox: EditText
+    private var filter = 0            // 0 tất cả, 1 video, 2 ảnh, 3 âm thanh
     private var allFiles: List<FileItem> = emptyList()
     private var askedPerm = false
 
@@ -156,6 +156,7 @@ class MainActivity : AppCompatActivity() {
         if (Sites.extractUrls(text).isEmpty()) return
         input.setText(text)
         showTab(0)
+        if (Prefs.autoStartShare) startDownload()
     }
 
     // ---------------------------------------------------------------- Khung giao diện
@@ -288,24 +289,22 @@ class MainActivity : AppCompatActivity() {
         linkCard.addView(row, ui.lp(8))
         page.addView(linkCard, ui.lp())
 
-        // Thẻ tùy chọn: chất lượng + MP3
+        // Thẻ tùy chọn: lấy gì (Video / MP3 / Ảnh bìa) + chất lượng
         val optCard = ui.card()
+        modeSeg = ui.Segmented(Mode.values().map { it.label }) { i ->
+            Prefs.mode = Mode.values()[i]
+            updateQualityUi()
+        }
+        modeSeg.select(Prefs.mode.ordinal)
         qualityButton = Button(this).apply { setOnClickListener { showQualityMenu() } }
         ui.styleButton(qualityButton, ui.rounded(ui.control, 4, ui.stroke), ui.ink, 4, 40, 14f)
         qualityButton.gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        audioOnly = CheckBox(this).apply {
-            text = "Chỉ tải âm thanh (MP3)"
-            setTextColor(ui.ink)
-            textSize = 14f
-            buttonTintList = ColorStateList.valueOf(ui.accent)
-            isChecked = Prefs.audioOnly
-            setOnCheckedChangeListener { _, v -> Prefs.audioOnly = v; updateQualityUi() }
-        }
         qualityHint = ui.body("", 12f, ui.sub)
-        optCard.addView(ui.label("Chất lượng"))
+        optCard.addView(ui.label("Lấy gì"))
+        optCard.addView(modeSeg.view, ui.lp(8))
+        optCard.addView(ui.label("Chất lượng video"), ui.lp(12))
         optCard.addView(qualityButton, ui.lp(8))
         optCard.addView(qualityHint, ui.lp(6))
-        optCard.addView(audioOnly, ui.lp(6))
         page.addView(optCard, ui.lp(12))
 
         downloadButton = ui.accentButton("Tải xuống", 46, 15f) { startDownload() }
@@ -338,7 +337,7 @@ class MainActivity : AppCompatActivity() {
             else -> "Nhận ra ${urls.size} link: " + urls.map { Sites.detect(it).name }.distinct().joinToString(", ")
         }
         siteLine.setTextColor(if (urls.isEmpty()) ui.sub else ui.accent)
-        downloadButton.text = if (urls.size > 1) "Tải ${urls.size} video" else "Tải xuống"
+        downloadButton.text = if (urls.size > 1) "Tải ${urls.size} link" else "Tải xuống"
     }
 
     private fun showQualityMenu() {
@@ -353,11 +352,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateQualityUi() {
-        val mp3 = audioOnly.isChecked
-        qualityButton.isEnabled = !mp3
-        qualityButton.alpha = if (mp3) 0.5f else 1f
-        qualityButton.text = if (mp3) "Âm thanh MP3" else Prefs.quality.label + "   ⌄"
-        qualityHint.text = if (mp3) "Chỉ lấy phần âm thanh, bỏ hình." else Prefs.quality.hint
+        val mode = Prefs.mode
+        val video = mode == Mode.VIDEO
+        qualityButton.isEnabled = video
+        qualityButton.alpha = if (video) 1f else 0.5f
+        qualityButton.text = if (video) Prefs.quality.label + "   ⌄" else "Không áp dụng cho ${mode.label}"
+        qualityHint.text = if (video) Prefs.quality.hint + "\n" + mode.hint else mode.hint
     }
 
     private fun clipboardText(): String? = try {
@@ -409,7 +409,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         askNotificationPermission()
-        Engine.enqueue(urls, audioOnly.isChecked, Prefs.quality)
+        Engine.enqueue(urls, Prefs.mode, Prefs.quality)
         input.setText("")
         input.clearFocus()
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
@@ -436,6 +436,13 @@ class MainActivity : AppCompatActivity() {
         val msg = ui.body("", 12f, ui.sub).apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END }
         val bar: ProgressBar = ui.progress()
         val hint = ui.body("", 12f, ui.warn).apply { visibility = View.GONE }
+        val thumbs = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+        val thumbScroll = android.widget.HorizontalScrollView(this@MainActivity).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(thumbs)
+        }
+        var thumbsShown = false
         val actions = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
@@ -452,13 +459,21 @@ class MainActivity : AppCompatActivity() {
             root.addView(msg, ui.lp(2))
             root.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(4)).apply { topMargin = ui.dp(8) })
             root.addView(hint, ui.lp(6))
+            root.addView(thumbScroll, ui.lp(10))
             root.addView(actions, ui.lp(8))
         }
 
         fun update() {
             val t = task
-            val kind = if (t.audio) "MP3" else t.quality.label.substringBefore(" (")
+            val kind = when (t.mode) {
+                Mode.VIDEO -> t.quality.label.substringBefore(" (")
+                else -> t.mode.label
+            }
             badge.text = "${t.site.name} · $kind"
+            if (t.state == TaskState.DONE && !thumbsShown) {
+                thumbsShown = true
+                showThumbs(t.results)
+            }
             title.text = t.title?.takeIf { it.isNotBlank() } ?: t.url
             msg.text = t.message
             msg.setTextColor(
@@ -488,15 +503,41 @@ class MainActivity : AppCompatActivity() {
 
         private fun add(b: Button) = actions.addView(b, ui.wrapLp().apply { marginStart = ui.dp(6) })
 
+        /** Ảnh thu nhỏ của các file vừa tải (tối đa 12); bấm để mở. */
+        private fun showThumbs(items: List<FileItem>) {
+            val shown = items.filter { it.kind != Kind.AUDIO }.take(12)
+            if (shown.isEmpty()) return
+            thumbScroll.visibility = View.VISIBLE
+            val size = ui.dp(if (shown.size == 1) 96 else 64)
+            for (item in shown) {
+                val iv = ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = ui.rounded(ui.control, 6)
+                    clipToOutline = true
+                    outlineProvider = ViewOutlineProvider.BACKGROUND
+                    contentDescription = item.name
+                    setOnClickListener { playItem(item) }
+                }
+                thumbs.addView(iv, LinearLayout.LayoutParams(size, size).apply { marginEnd = ui.dp(6) })
+                loadThumb(item, iv, 200)
+            }
+            val more = items.count { it.kind != Kind.AUDIO } - shown.size
+            if (more > 0) thumbs.addView(ui.body("+$more", 13f, ui.sub).apply { gravity = Gravity.CENTER },
+                LinearLayout.LayoutParams(size, size))
+        }
+
         private fun buildActions() {
             actions.removeAllViews()
             val t = task
             when (t.state) {
                 TaskState.QUEUED, TaskState.RUNNING -> add(ui.smallButton("Dừng", ui.danger) { Engine.cancel(t) })
                 TaskState.DONE -> {
-                    t.result?.let { item ->
-                        add(ui.smallButton("Phát") { playItem(item) })
-                        add(ui.smallButton("Chia sẻ") { shareItem(item) })
+                    val items = t.results.ifEmpty { listOfNotNull(t.result) }
+                    val first = t.result ?: items.firstOrNull()
+                    if (first != null) {
+                        add(ui.smallButton(if (first.kind == Kind.IMAGE) "Xem" else "Phát") { playItem(first) })
+                        add(ui.smallButton("Chia sẻ") { shareItems(items) })
+                        if (items.size > 1) add(ui.smallButton("Thư mục") { openFolder(first.kind) })
                     }
                     add(ui.smallButton("Ẩn", ui.sub) { Engine.remove(t) })
                 }
@@ -579,22 +620,30 @@ class MainActivity : AppCompatActivity() {
         top.addView(ui.smallButton("Làm mới") { refreshFiles() }, ui.wrapLp())
         page.addView(top, ui.lp())
 
-        val seg = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        filterSeg = ui.Segmented(listOf("Tất cả", "Video", "Ảnh", "Âm thanh")) { i -> filter = i; renderFiles() }
+        filterSeg.select(0)
+        page.addView(filterSeg.view, ui.lp(12))
+
+        searchBox = EditText(this).apply {
+            hint = "Tìm theo tên file"
+            setHintTextColor(ui.sub)
+            setTextColor(ui.ink)
+            textSize = 14f
+            isSingleLine = true
             background = ui.rounded(ui.control, 4, ui.stroke)
-            setPadding(ui.dp(2), ui.dp(2), ui.dp(2), ui.dp(2))
+            setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) = renderFiles()
+            })
         }
-        listOf("Tất cả", "Video", "Âm thanh").forEachIndexed { i, name ->
-            val b = Button(this).apply { text = name; setOnClickListener { filter = i; renderFiles() } }
-            ui.styleButton(b, ui.rounded(Color.TRANSPARENT, 4), ui.ink, 4, 32, 13f)
-            seg.addView(b, ui.weightLp())
-            filterButtons += b
-        }
-        page.addView(seg, ui.lp(12))
+        page.addView(searchBox, ui.lp(8))
 
         val folders = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        folders.addView(ui.subtleButton("Thư mục Video", 38) { openFolder(false) }, ui.weightLp(8))
-        folders.addView(ui.subtleButton("Thư mục Nhạc", 38) { openFolder(true) }, ui.weightLp())
+        folders.addView(ui.subtleButton("Thư mục Video", 36, 13f) { openFolder(Kind.VIDEO) }, ui.weightLp(6))
+        folders.addView(ui.subtleButton("Thư mục Ảnh", 36, 13f) { openFolder(Kind.IMAGE) }, ui.weightLp(6))
+        folders.addView(ui.subtleButton("Thư mục Nhạc", 36, 13f) { openFolder(Kind.AUDIO) }, ui.weightLp())
         page.addView(folders, ui.lp(8))
 
         filesList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -603,7 +652,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun mediaPerms(): Array<String> =
-        if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) arrayOf(
+            Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO, Manifest.permission.READ_MEDIA_IMAGES
+        )
         else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
 
     private fun ensureMediaPermission() {
@@ -626,28 +677,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderFiles() {
-        filterButtons.forEachIndexed { i, b ->
-            val sel = i == filter
-            b.background = ui.ripple(ui.rounded(if (sel) ui.card else Color.TRANSPARENT, 4, if (sel) ui.stroke else null), 4)
-            b.setTextColor(if (sel) ui.ink else ui.sub)
-            b.typeface = if (sel) ui.medium else android.graphics.Typeface.DEFAULT
-        }
-        val items = when (filter) {
-            1 -> allFiles.filter { !it.audio }
-            2 -> allFiles.filter { it.audio }
-            else -> allFiles
+        if (!::filterSeg.isInitialized) return
+        val q = searchBox.text.toString().trim()
+        val items = allFiles.filter { f ->
+            when (filter) {
+                1 -> f.kind == Kind.VIDEO
+                2 -> f.kind == Kind.IMAGE
+                3 -> f.kind == Kind.AUDIO
+                else -> true
+            } && (q.isEmpty() || f.name.contains(q, ignoreCase = true))
         }
         filesList.removeAllViews()
         val total = allFiles.sumOf { it.size }
         filesSummary.text =
             if (allFiles.isEmpty()) "Chưa có file nào"
-            else "${allFiles.size} file · ${Formatter.formatFileSize(this, total)}"
+            else Kind.values().mapNotNull { k ->
+                val n = allFiles.count { it.kind == k }
+                if (n == 0) null else "$n ${k.label.lowercase()}"
+            }.joinToString(" · ") + " · " + Formatter.formatFileSize(this, total)
         if (items.isEmpty()) {
             val empty = ui.card()
             empty.addView(ui.body(
-                if (allFiles.isEmpty()) "Video bạn tải sẽ xuất hiện ở đây.\n\nNếu vừa cài lại app mà không thấy file cũ, " +
+                if (allFiles.isEmpty()) "Video, ảnh và nhạc bạn tải sẽ xuất hiện ở đây.\n\nNếu vừa cài lại app mà không thấy file cũ, " +
                     "hãy bấm \"Làm mới\" và cấp quyền truy cập ảnh/video khi được hỏi."
-                else "Không có file nào thuộc mục này.", 13f, ui.sub
+                else "Không có file nào khớp.", 13f, ui.sub
             ))
             filesList.addView(empty, ui.lp())
             return
@@ -656,6 +709,15 @@ class MainActivity : AppCompatActivity() {
         for (item in shown) filesList.addView(fileRow(item), ui.lp(8))
         if (items.size > shown.size) {
             filesList.addView(ui.body("Đang hiện ${shown.size}/${items.size} file mới nhất. Mở thư mục để xem tất cả.", 12f, ui.sub), ui.lp(8))
+        }
+    }
+
+    private fun loadThumb(item: FileItem, into: ImageView, px: Int) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val bmp = contentResolver.loadThumbnail(item.uri, Size(px, px), null)
+                withContext(Dispatchers.Main) { into.setImageBitmap(bmp) }
+            } catch (_: Exception) {}
         }
     }
 
@@ -670,6 +732,7 @@ class MainActivity : AppCompatActivity() {
             background = ui.rounded(ui.control, 4)
             clipToOutline = true
             outlineProvider = ViewOutlineProvider.BACKGROUND
+            contentDescription = item.name
             setOnClickListener { playItem(item) }
         }
         row.addView(thumb, LinearLayout.LayoutParams(ui.dp(72), ui.dp(72)))
@@ -678,22 +741,16 @@ class MainActivity : AppCompatActivity() {
         col.addView(ui.body(item.name, 14f).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
         col.addView(ui.body(
             Formatter.formatFileSize(this, item.size) + " · " +
-                DateFormat.format("dd/MM HH:mm", item.added * 1000) + " · " + (if (item.audio) "Âm thanh" else "Video"),
+                DateFormat.format("dd/MM HH:mm", item.added * 1000) + " · " + item.kind.label,
             12f, ui.sub
         ), ui.lp(2))
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        actions.addView(ui.smallButton("Phát") { playItem(item) }, ui.weightLp(6))
-        actions.addView(ui.smallButton("Chia sẻ") { shareItem(item) }, ui.weightLp(6))
+        actions.addView(ui.smallButton(if (item.kind == Kind.IMAGE) "Xem" else "Phát") { playItem(item) }, ui.weightLp(6))
+        actions.addView(ui.smallButton("Chia sẻ") { shareItems(listOf(item)) }, ui.weightLp(6))
         actions.addView(ui.smallButton("Xóa", ui.danger) { confirmDelete(item) }, ui.weightLp())
         col.addView(actions, ui.lp(8))
         row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = ui.dp(12) })
-
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                val bmp = contentResolver.loadThumbnail(item.uri, Size(200, 200), null)
-                withContext(Dispatchers.Main) { thumb.setImageBitmap(bmp) }
-            } catch (_: Exception) {}
-        }
+        loadThumb(item, thumb, 200)
         return row
     }
 
@@ -708,14 +765,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun shareItem(item: FileItem) {
+    /** Chia sẻ một hoặc nhiều file (vd. cả bộ ảnh của một bài đăng) trong một lần. */
+    private fun shareItems(items: List<FileItem>) {
+        if (items.isEmpty()) return
         try {
-            val i = Intent(Intent.ACTION_SEND).setType(item.mime)
-                .putExtra(Intent.EXTRA_STREAM, item.uri)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val i = if (items.size == 1) {
+                Intent(Intent.ACTION_SEND).setType(items[0].mime).putExtra(Intent.EXTRA_STREAM, items[0].uri)
+            } else {
+                val types = items.map { it.mime.substringBefore('/') }.distinct()
+                Intent(Intent.ACTION_SEND_MULTIPLE)
+                    .setType(if (types.size == 1) types[0] + "/*" else "*/*")
+                    .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(items.map { it.uri }))
+            }
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             startActivity(Intent.createChooser(i, "Chia sẻ"))
         } catch (e: Exception) {
-            toast("Không chia sẻ được file này")
+            toast("Không chia sẻ được")
         }
     }
 
@@ -748,9 +813,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Mở thư mục Movies/VideoDL (hoặc Music/VideoDL) bằng ứng dụng quản lý file của máy. */
-    private fun openFolder(audio: Boolean) {
-        val rel = (if (audio) "Music" else "Movies") + "/VideoDL"
+    /** Mở thư mục Movies/VideoDL, Pictures/VideoDL hoặc Music/VideoDL bằng ứng dụng quản lý file của máy. */
+    private fun openFolder(kind: Kind) {
+        val rel = kind.folder
         val docUri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:$rel")
         try {
             startActivity(
@@ -785,6 +850,16 @@ class MainActivity : AppCompatActivity() {
 
         val opt = ui.card()
         opt.addView(ui.title("Tùy chọn"))
+        opt.addView(ui.switchRow(
+            "Lưu cả chuyển động của ảnh động",
+            "Ảnh động (live photo) trên Douyin: lưu ảnh tĩnh kèm một đoạn video ngắn của phần chuyển động.",
+            Prefs.liveVideo
+        ) { Prefs.liveVideo = it }, ui.lp(12))
+        opt.addView(ui.switchRow(
+            "Tự tải khi chia sẻ link vào app",
+            "Bấm Chia sẻ → Video Downloader trong TikTok, Douyin... là tải luôn, không cần bấm nút Tải.",
+            Prefs.autoStartShare
+        ) { Prefs.autoStartShare = it }, ui.lp(12))
         opt.addView(ui.switchRow(
             "Gợi ý link vừa sao chép",
             "Khi mở app, hỏi có muốn tải link đang nằm trong bộ nhớ tạm không.",

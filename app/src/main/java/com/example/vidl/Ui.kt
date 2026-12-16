@@ -169,6 +169,35 @@ class Ui(private val ctx: Context) {
         return r
     }
 
+    /** Nút chọn kiểu phân đoạn (segmented control): một hàng nút, nút đang chọn nổi lên. */
+    inner class Segmented(labels: List<String>, private val onSelect: (Int) -> Unit) {
+        val view = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(control, 6, stroke)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        var selected = -1
+            private set
+        private val buttons: List<Button> = labels.mapIndexed { i, l ->
+            Button(ctx).also { b ->
+                b.text = l
+                styleButton(b, rounded(Color.TRANSPARENT, 4), ink, 4, 34, 13f)
+                b.setOnClickListener { if (i != selected) { select(i); onSelect(i) } }
+                view.addView(b, weightLp())
+            }
+        }
+
+        fun select(i: Int) {
+            selected = i
+            buttons.forEachIndexed { k, b ->
+                val on = k == i
+                b.background = ripple(rounded(if (on) card else Color.TRANSPARENT, 4, if (on) stroke else null), 4)
+                b.setTextColor(if (on) ink else sub)
+                b.typeface = if (on) medium else Typeface.DEFAULT
+            }
+        }
+    }
+
     fun lp(top: Int = 0): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { topMargin = dp(top) }

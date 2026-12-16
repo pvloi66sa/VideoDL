@@ -136,8 +136,8 @@ object Engine {
 
     // ---------------------------------------------------------------- Hàng đợi
 
-    fun enqueue(urls: List<String>, audio: Boolean, quality: Quality): List<Task> {
-        val list = urls.map { Task(ids.getAndIncrement(), it, Sites.detect(it), audio, quality) }
+    fun enqueue(urls: List<String>, mode: Mode, quality: Quality): List<Task> {
+        val list = urls.map { Task(ids.getAndIncrement(), it, Sites.detect(it), mode, quality) }
         tasks.addAll(0, list.reversed())
         startService()
         list.forEach { queue.trySend(it) }
@@ -165,7 +165,7 @@ object Engine {
     fun retry(t: Task) {
         if (!t.finished) return
         tasks.remove(t)
-        enqueue(listOf(t.url), t.audio, t.quality)
+        enqueue(listOf(t.url), t.mode, t.quality)
     }
 
     fun remove(t: Task) {
@@ -245,6 +245,15 @@ object Engine {
     private fun plan(t: Task): List<Step> {
         val cfg = ConfigRepo.cfg
         val steps = mutableListOf<Step>()
+        if (t.site.id == "tiktok") {
+            // yt-dlp không tải được bài đăng ảnh; đọc trang trước để nhận ra bài ảnh,
+            // bài video thì nhường yt-dlp, yt-dlp lỗi mới tải video từ dữ liệu trang.
+            steps += Step("TikTok · bài ảnh") { tk, d -> TikTok.viaPage(tk, d, allowVideo = false) }
+            steps += Step("yt-dlp") { tk, d -> runYtdlp(tk, d, TikTok.resolve(tk)) }
+            steps += Step("TikTok · trang") { tk, d -> TikTok.viaPage(tk, d, allowVideo = true) }
+            if (Prefs.sniffer) steps += Step("Dò bằng trình duyệt") { tk, d -> Sniffer.run(tk, d) }
+            return steps
+        }
         if (t.site.id == "douyin") {
             steps += Step("Douyin · trang chia sẻ") { tk, d -> Douyin.viaShare(tk, d) }
             steps += Step("Douyin · trình duyệt") { tk, d -> Douyin.viaWeb(tk, d) }
@@ -262,10 +271,13 @@ object Engine {
         return steps
     }
 
-    private val mediaExts = setOf("mp4", "mkv", "webm", "mov", "m4v", "mp3", "m4a", "opus", "ogg", "aac", "flac", "wav")
+    private val mediaExts = setOf("mp4", "mkv", "webm", "mov", "m4v", "mp3", "m4a", "opus", "ogg", "aac", "flac", "wav") +
+        Gallery.imageExts
 
+    /** File kết quả, xếp theo tên để ảnh giữ đúng thứ tự 01, 02... */
     fun mediaFiles(dir: File): List<File> =
-        dir.walkTopDown().filter { it.isFile && it.extension.lowercase() in mediaExts && it.length() > 0 }.toList()
+        dir.walkTopDown().filter { it.isFile && it.extension.lowercase() in mediaExts && it.length() > 0 }
+            .sortedBy { it.name }.toList()
 
     private suspend fun process(t: Task) {
         t.state = TaskState.RUNNING
@@ -290,6 +302,8 @@ object Engine {
                     errors += "${s.name}: không có file nào được tải về"
                 } catch (e: CancelledException) {
                     throw e
+                } catch (e: SkipStepException) {
+                    dir.listFiles()?.forEach { it.deleteRecursively() }
                 } catch (e: Exception) {
                     if (t.cancelled) throw CancelledException()
                     val msg = Errors.clean(e.message)
@@ -310,23 +324,23 @@ object Engine {
             t.message = "Đang lưu vào Thư viện..."
             t.progress = -1
             changed()
-            var saved = 0
-            var last: FileItem? = null
-            for (f in mediaFiles(dir)) {
-                val item = Gallery.save(app, f)
-                if (item != null) { saved++; last = item }
+            val saved = mutableListOf<FileItem>()
+            val files = mediaFiles(dir)
+            files.forEachIndexed { i, f ->
+                if (files.size > 1) { t.message = "Đang lưu ${i + 1}/${files.size}..."; changed(false) }
+                Gallery.save(app, Gallery.fixExt(f))?.let { saved += it }
             }
-            if (saved == 0) {
+            if (saved.isEmpty()) {
                 errors += "Lưu file: không ghi được vào Thư viện"
                 throw IOException("save-failed")
             }
-            t.result = last
-            t.savedCount = saved
+            t.results = saved
+            t.result = saved.firstOrNull { it.kind != Kind.IMAGE } ?: saved.first()
+            t.savedCount = saved.size
             t.state = TaskState.DONE
             t.progress = 100
-            if (t.title.isNullOrBlank()) t.title = last?.name
-            t.message = (if (saved > 1) "Đã lưu $saved file" else "Đã lưu") +
-                " · " + (if (last?.audio == true) "Music/VideoDL" else "Movies/VideoDL")
+            if (t.title.isNullOrBlank()) t.title = saved.first().name
+            t.message = describe(saved)
             _files.value = counter.incrementAndGet()
             Notifier.done(app, t)
         } catch (e: CancelledException) {
@@ -349,6 +363,20 @@ object Engine {
             dir.deleteRecursively()
             changed()
         }
+    }
+
+    /** Vd. "Đã lưu 9 ảnh, 3 video · Pictures/VideoDL". */
+    private fun describe(items: List<FileItem>): String {
+        val parts = Kind.values().mapNotNull { k ->
+            val n = items.count { it.kind == k }
+            if (n == 0) null else when (k) {
+                Kind.IMAGE -> "$n ảnh"
+                Kind.VIDEO -> "$n video"
+                Kind.AUDIO -> "$n file âm thanh"
+            }
+        }
+        val folders = items.map { it.kind.folder }.distinct().joinToString(", ")
+        return (if (items.size == 1) "Đã lưu" else "Đã lưu " + parts.joinToString(", ")) + " · " + folders
     }
 
     // ---------------------------------------------------------------- yt-dlp
@@ -417,7 +445,12 @@ object Engine {
         if (agent != null) req.addOption("--user-agent", agent)
         if (referer != null) req.addOption("--referer", referer)
         if (!cookieHeader.isNullOrEmpty()) req.addOption("--add-header", "Cookie:$cookieHeader")
-        if (t.audio) {
+        if (t.cover) {
+            // Chỉ lấy ảnh bìa, đổi sang JPG cho dễ mở
+            req.addOption("--write-thumbnail")
+            req.addOption("--skip-download")
+            req.addOption("--convert-thumbnails", "jpg")
+        } else if (t.audio) {
             req.addOption("-x")
             req.addOption("--audio-format", "mp3")
             req.addOption("--audio-quality", "0")
