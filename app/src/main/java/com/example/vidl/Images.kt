@@ -60,7 +60,7 @@ object Images {
             try {
                 Http.download(u, f, referer, ua, cookie, t) { }
                 if (f.length() < 1000) { f.delete(); continue }
-                return Gallery.fixExt(f)
+                return toJpegIfWebp(Gallery.fixExt(f))
             } catch (e: CancelledException) {
                 f.delete(); throw e
             } catch (e: Exception) {
@@ -69,6 +69,32 @@ object Images {
         }
         if (lastErr != null && urls.isNotEmpty()) throw IOException("không tải được: ${lastErr.message}")
         return null
+    }
+
+    /** WEBP động (nhiều khung hình): cờ "animation" trong khối VP8X. */
+    private fun isAnimatedWebp(f: File): Boolean {
+        val h = ByteArray(32)
+        val n = try { f.inputStream().use { it.read(h) } } catch (e: Exception) { -1 }
+        if (n < 21) return false
+        val vp8x = h[12] == 'V'.code.toByte() && h[13] == 'P'.code.toByte() && h[14] == '8'.code.toByte() && h[15] == 'X'.code.toByte()
+        return vp8x && (h[20].toInt() and 0x02) != 0
+    }
+
+    /**
+     * Douyin hay chỉ đưa ảnh dạng WEBP; nhiều app (Zalo, Facebook, máy tính cũ) mở/gửi kém.
+     * Đổi ảnh WEBP tĩnh sang JPG chất lượng cao; WEBP động giữ nguyên để không mất chuyển động.
+     */
+    fun toJpegIfWebp(f: File): File {
+        if (!f.extension.equals("webp", true) || isAnimatedWebp(f)) return f
+        return try {
+            val bmp = android.graphics.BitmapFactory.decodeFile(f.absolutePath) ?: return f
+            val out = File(f.parentFile, f.nameWithoutExtension + ".jpg")
+            out.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, it) }
+            bmp.recycle()
+            if (out.length() > 0) { f.delete(); out } else { out.delete(); f }
+        } catch (e: Throwable) {
+            f
+        }
     }
 
     /**

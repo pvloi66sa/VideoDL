@@ -81,7 +81,15 @@ private const val JS_POLL = """
   var out='';
   if(window.__vdCap){ out=window.__vdCap; window.__vdCap=''; }
   else if(window.__vdState===2){ out=window.__vdres||''; window.__vdres=''; window.__vdState=out?4:3; }
-  return JSON.stringify({rd:!!document.getElementById('RENDER_DATA'),api:out});
+  var vids=[];
+  try{
+    var vs=document.querySelectorAll('video, video source');
+    for(var i=0;i<vs.length;i++){
+      var s=vs[i].currentSrc||vs[i].src||'';
+      if(s && s.indexOf('blob:')!==0 && vids.indexOf(s)<0) vids.push(s);
+    }
+  }catch(e){}
+  return JSON.stringify({rd:!!document.getElementById('RENDER_DATA'),api:out,vids:vids});
 })()
 """
 
@@ -135,7 +143,10 @@ object Douyin {
 
     /** res = cạnh dài của khung hình (0 = không rõ). */
     private class Cand(val url: String, val ua: String, val res: Int = 0)
-    private class WebResult(val cands: List<Cand>, val videoIds: Set<String>, val title: String?, val post: PostInfo?)
+    private class WebResult(
+        val cands: List<Cand>, val videoIds: Set<String>, val title: String?, val post: PostInfo?,
+        val domVideos: List<String> = emptyList()
+    )
 
     private fun status(t: Task, s: String) {
         t.message = s
@@ -264,13 +275,48 @@ object Douyin {
 
     /** Chọn cách tải theo loại bài: bài ảnh / ảnh bìa thì tải ảnh, còn lại tải video. */
     private suspend fun deliver(t: Task, web: WebResult, id: String, dir: File, cookie: String?, ua: String) {
-        val post = web.post
+        var post = web.post
+        if (post != null && post.isImagePost && !t.audio && !t.cover && Prefs.liveVideo &&
+            post.images.none { it.liveUrls.isNotEmpty() }
+        ) {
+            post = withLivePhotos(t, id, post)
+        }
         if (post != null && (post.isImagePost || t.cover)) {
             val name = Engine.safeName(post.title ?: web.title ?: "").take(50).trim().ifEmpty { "douyin" } + " [$id]"
             Images.downloadPost(t, post, dir, name, REFERER, ua, cookie)
             return
         }
         downloadBest(t, web, id, dir, cookie)
+    }
+
+    /**
+     * Trang chia sẻ di động thường chỉ có ảnh tĩnh: phần chuyển động của ảnh động (实况) không nằm trong dữ liệu.
+     * Mở trang bài trên douyin.com bằng trình duyệt ngầm để lấy nó — từ dữ liệu chi tiết trang tự tải,
+     * hoặc từ chính các thẻ <video> trang gắn vào khi hiển thị ảnh động.
+     */
+    private fun withLivePhotos(t: Task, id: String, post: PostInfo): PostInfo {
+        if (Engine.host() == null) return post
+        status(t, "Douyin: tìm phần chuyển động của ảnh động...")
+        val r = try {
+            runWebStage(t, id, false, 25, pageUrl = cfg.noteWebUrl.replace("{id}", id), needLive = true)
+        } catch (e: CancelledException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        } ?: return post
+        // Dữ liệu chi tiết có ảnh động: dùng luôn (đủ cả ảnh lẫn video từng ảnh)
+        r.post?.takeIf { p -> p.images.any { it.liveUrls.isNotEmpty() } }?.let { p ->
+            return PostInfo(p.title ?: post.title, p.images, p.musicUrls.ifEmpty { post.musicUrls }, p.coverUrls.ifEmpty { post.coverUrls })
+        }
+        val vids = r.domVideos.filter { looksLikeVideoUrl(it) || it.contains("douyinvod") || it.contains(".mp4") }
+        if (vids.isEmpty()) return post
+        // Chỉ có video lấy từ trang: ghép theo thứ tự nếu số lượng khớp, không thì lưu thêm thành file riêng
+        val imgs = if (vids.size == post.images.size) {
+            post.images.mapIndexed { i, img -> PostImage(img.urls, listOf(vids[i])) }
+        } else {
+            post.images + vids.map { PostImage(emptyList(), listOf(it)) }
+        }
+        return PostInfo(post.title, imgs, post.musicUrls, post.coverUrls)
     }
 
     /** Đọc ảnh, ảnh động, nhạc nền, ảnh bìa — chấp nhận cả kiểu tên trường của API (snake_case) và web (camelCase). */
@@ -284,7 +330,7 @@ object Douyin {
             if (urls.isEmpty()) continue
             // Ảnh động (实况): mỗi ảnh có object "video" riêng chứa đoạn chuyển động
             val live = mutableListOf<Cand>()
-            o.optJSONObject("video")?.let { collectPlayUrls(it, live) }
+            collectPlayUrls(o, live)   // thường ở images[i].video.play_addr, nhưng tên trường hay đổi
             val liveUrls = live.map { normUrl(it.url).replace(cfg.watermarkFrom, cfg.watermarkTo) }
                 .filter { looksLikeVideoUrl(it) }.distinct()
             imgs += PostImage(urls.distinct(), liveUrls)
@@ -460,7 +506,7 @@ object Douyin {
         t.check()
         status(t, "Douyin: cần bạn xác minh trong cửa sổ vừa mở; app sẽ tự lấy video khi xong...")
         var closed = false
-        runWebStage(t, id, true, 180) { closed = true }?.let { return it }
+        runWebStage(t, id, true, 180, onUserClose = { closed = true })?.let { return it }
         t.check()
         val msg = when {
             closed -> "Bạn đã đóng cửa sổ trước khi Douyin trả dữ liệu video."
@@ -471,13 +517,33 @@ object Douyin {
         throw IOException("$msg [Chẩn đoán: $lastDiag]")
     }
 
-    private fun runWebStage(t: Task, id: String, visible: Boolean, timeoutSec: Long, onUserClose: (() -> Unit)? = null): WebResult? {
+    /**
+     * @param pageUrl trang cần mở (mặc định trang video)
+     * @param needLive chỉ đi tìm đoạn chuyển động của ảnh động: chờ tới khi thấy, thay vì dừng ngay khi có dữ liệu bài
+     */
+    private fun runWebStage(
+        t: Task, id: String, visible: Boolean, timeoutSec: Long,
+        pageUrl: String = cfg.videoPageUrl.replace("{id}", id), needLive: Boolean = false,
+        onUserClose: (() -> Unit)? = null
+    ): WebResult? {
         val act = Engine.host() ?: throw IOException("cần mở app để dùng trình duyệt nhúng")
         val latch = CountDownLatch(1)
         val urls = mutableListOf<Cand>()
         var post: PostInfo? = null
         // Đã có đủ dữ liệu: link video, hoặc bài đăng ảnh, hoặc ảnh bìa khi chỉ cần ảnh bìa
-        fun got() = urls.isNotEmpty() || post?.isImagePost == true || (t.cover && post?.coverUrls?.isNotEmpty() == true)
+        val domVideos = mutableListOf<String>()
+        var firstVidAt = 0L
+        var apiAt = 0L
+        fun hasLive() = post?.images?.any { it.liveUrls.isNotEmpty() } == true
+        fun got(): Boolean {
+            if (needLive) {
+                val now = System.currentTimeMillis()
+                return hasLive() ||
+                    (firstVidAt > 0 && now - firstVidAt > 3000) ||   // đã thấy video trên trang, chờ gom thêm 3 giây
+                    (apiAt > 0 && now - apiAt > 8000)                // dữ liệu bài đã về mà vẫn không có ảnh động
+            }
+            return urls.isNotEmpty() || post?.isImagePost == true || (t.cover && post?.coverUrls?.isNotEmpty() == true)
+        }
         val videoIds = linkedSetOf<String>()
         var title: String? = null
         var rdDone = false
@@ -498,7 +564,7 @@ object Douyin {
             if (hookOk) {
                 try { WebViewCompat.addDocumentStartJavaScript(web, JS_HOOK, setOf("*")) } catch (_: Exception) {}
             }
-            web.loadUrl(cfg.videoPageUrl.replace("{id}", id))
+            web.loadUrl(pageUrl)
             webRef = web
 
             if (visible) {
@@ -543,6 +609,16 @@ object Douyin {
                                 if (d != null && d.optString("aweme_id") == id) {
                                     absorbDetail(d, urls, videoIds)?.let { title = it }
                                     post = parsePost(d)
+                                    if (apiAt == 0L) apiAt = System.currentTimeMillis()
+                                }
+                            }
+                            o.optJSONArray("vids")?.let { a ->
+                                for (i in 0 until a.length()) {
+                                    val v = normUrl(a.optString(i))
+                                    if (v.startsWith("http") && v !in domVideos) {
+                                        domVideos += v
+                                        if (firstVidAt == 0L) firstVidAt = System.currentTimeMillis()
+                                    }
                                 }
                             }
                         } catch (_: Exception) {}
@@ -557,6 +633,7 @@ object Douyin {
                                     if (d != null) {
                                         absorbDetail(d, urls, videoIds)?.let { title = it }
                                         post = parsePost(d)
+                                        if (apiAt == 0L) apiAt = System.currentTimeMillis()
                                     }
                                 } catch (_: Exception) {}
                                 if (got()) latch.countDown() else handler.postDelayed(this, 1000)
@@ -580,9 +657,10 @@ object Douyin {
         t.check()
 
         val all = synchronized(urls) { urls.distinctBy { it.url } }
+        if (needLive) return WebResult(all, videoIds, title, post, domVideos.toList())
         if (all.isEmpty() && !got()) return null
         all.forEach { c -> Regex("video_id=([0-9A-Za-z]{10,})").find(c.url)?.let { videoIds.add(it.groupValues[1]) } }
-        return WebResult(all, videoIds, title, post)
+        return WebResult(all, videoIds, title, post, domVideos.toList())
     }
 
     // ---------------------------------------------------------------- Chọn bản và tải

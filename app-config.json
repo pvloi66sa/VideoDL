@@ -1,5 +1,5 @@
 {
-  "configVersion": 4,
+  "configVersion": 5,
   "message": "",
   "_ghiChu": "File này điều khiển cách app lấy video. Sửa rồi push là mọi máy đã cài tự dùng cấu hình mới ở lần mở app kế tiếp, KHÔNG cần cài lại APK. Mọi trường đều có thể bỏ trống; trường nào thiếu thì app dùng giá trị mặc định nằm sẵn trong APK.",
   "_vềUserAgent": "Chuỗi nhận dạng trình duyệt gửi kèm mỗi yêu cầu.",
@@ -13,6 +13,7 @@
   "sharePageUrl": "https://www.iesdouyin.com/share/video/{id}/",
   "shareReferer": "https://www.iesdouyin.com/",
   "notePageUrl": "https://www.iesdouyin.com/share/note/{id}/",
+  "noteWebUrl": "https://www.douyin.com/note/{id}",
   "routerDataRegex": "window\\._ROUTER_DATA\\s*=\\s*",
   "_vềCách2": "Trang video chính và đường dẫn API chi tiết mà app lắng nghe trong trình duyệt ngầm.",
   "videoPageUrl": "https://www.douyin.com/video/{id}",
