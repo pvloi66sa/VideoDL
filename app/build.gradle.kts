@@ -10,8 +10,8 @@ android {
         applicationId = "com.example.vidl"
         minSdk = 29
         targetSdk = 34
-        versionCode = 8
-        versionName = "2.6"
+        versionCode = 9
+        versionName = "2.7"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     compileOptions {

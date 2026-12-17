@@ -103,27 +103,54 @@ private const val JS_RD = """
 """
 
 /**
- * Ghép thẻ <video> với ảnh của bài: mỗi ảnh có mã riêng trong link (__KEYS__).
- * Đi ngược lên các thẻ cha của video; thẻ cha gần nhất chứa ĐÚNG MỘT mã ảnh cho biết video thuộc ảnh nào.
- * Video không nằm cạnh ảnh nào của bài (quảng cáo, đề xuất) bị bỏ qua.
+ * Ghép thẻ <video> với ảnh của bài (__KEYS__ = mã riêng của từng ảnh, có trong link ảnh).
+ * Phần chuyển động của ảnh động luôn nằm CHỒNG LÊN đúng ảnh của nó; quảng cáo, video đề xuất nằm chỗ khác.
+ * Nên chỉ nhận video có ảnh xem trước (poster) là ảnh của bài, hoặc trùng khít (≥ 50% diện tích) với ảnh đó
+ * VÀ cùng nằm trong một khung nhỏ (khung cha chung không lớn quá 3 lần video/ảnh) — để một slide băng chuyền
+ * bị đẩy ra ngoài màn hình không "trùng" nhầm với quảng cáo nằm đúng chỗ đó.
+ * Ảnh có thể là thẻ <img> hoặc ảnh nền CSS.
  */
 private const val JS_LIVE = """
 (function(keys){
   var out=[];
   try{
+    function keyOf(s){ s=s||''; var f=-1; for(var k=0;k<keys.length;k++){ if(keys[k]&&s.indexOf(keys[k])>=0){ if(f>=0&&f!==k) return -2; f=k; } } return f; }
+    function ov(a,b){
+      var x=Math.max(0,Math.min(a.right,b.right)-Math.max(a.left,b.left));
+      var y=Math.max(0,Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top));
+      return x*y/Math.max(1,a.width*a.height);
+    }
+    function lca(a,b){ var seen=[]; for(var x=a;x;x=x.parentElement) seen.push(x); for(var y=b;y;y=y.parentElement){ if(seen.indexOf(y)>=0) return y; } return null; }
+    function near(v,vr,h){
+      var c=lca(v,h.e); if(!c) return false;
+      var cr=c.getBoundingClientRect();
+      return cr.width*cr.height <= 3*Math.max(vr.width*vr.height, h.r.width*h.r.height);
+    }
+    var holders=[];
+    var els=document.querySelectorAll('img,[style*="url("]');
+    for(var i=0;i<els.length;i++){
+      var e=els[i];
+      var k=keyOf((e.currentSrc||e.src||'')+' '+(e.getAttribute('style')||''));
+      if(k<0) continue;
+      var r=e.getBoundingClientRect();
+      if(r.width>20&&r.height>20) holders.push({k:k,r:r,e:e});
+    }
     var vs=document.querySelectorAll('video');
-    for(var i=0;i<vs.length;i++){
-      var v=vs[i]; var s=v.currentSrc||v.src||'';
+    for(var j=0;j<vs.length;j++){
+      var v=vs[j]; var s=v.currentSrc||v.src||'';
       if(!s){ var so=v.querySelector('source'); if(so) s=so.src||''; }
       if(!s||s.indexOf('blob:')===0) continue;
-      var hit=-1, a=v;
-      for(var d=0; d<10 && a && hit<0; d++){
-        var html=(d===0)?(a.outerHTML||''):(a.innerHTML||'');
-        var m=[];
-        for(var k=0;k<keys.length;k++){ if(keys[k] && html.indexOf(keys[k])>=0) m.push(k); }
-        if(m.length===1){ hit=m[0]; break; }
-        if(m.length>1) break;
-        a=a.parentElement;
+      var hit=keyOf(v.getAttribute('poster')||'');
+      if(hit<0){
+        var vr=v.getBoundingClientRect();
+        if(vr.width<=20||vr.height<=20) continue;
+        var best=-1, bestOv=0, amb=false;
+        for(var h=0;h<holders.length;h++){
+          var o=ov(vr,holders[h].r);
+          if(o>=0.5 && near(v,vr,holders[h])){ if(best>=0&&holders[h].k!==best) amb=true; if(o>bestOv){ bestOv=o; best=holders[h].k; } }
+        }
+        if(amb) continue;
+        hit=best;
       }
       if(hit>=0) out.push({i:hit,s:s});
     }
